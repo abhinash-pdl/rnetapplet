@@ -139,6 +139,8 @@ pub struct Model {
     pub activating_ssid: Option<Ssid>,
     pub active_iface: Option<String>,
     pub active_ipv4: Option<String>,
+    pub active_ipv6: Option<String>,
+    pub active_bssid: Option<String>,
     pub active_bitrate_kbps: Option<u32>,
     pub active_gateway: Option<String>,
     pub active_dns: Vec<String>,
@@ -190,6 +192,63 @@ pub const MSG_FAILED: &str = "Couldn't connect";
 pub const MSG_WRONG_PASSWORD: &str = "Incorrect password";
 #[allow(dead_code)]
 pub const MSG_WRONG_ENTERPRISE: &str = "Incorrect identity or password";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EnterpriseOptions {
+    pub method: String,
+    pub phase2_auth: String,
+    pub anonymous_identity: String,
+    pub domain_suffix: String,
+    pub ca_mode: u8,
+    pub ca_cert: Option<Vec<u8>>,
+    pub client_cert: Option<Vec<u8>>,
+    pub private_key: Option<Vec<u8>>,
+    pub private_key_password: Secret,
+}
+
+impl Default for EnterpriseOptions {
+    fn default() -> Self {
+        Self {
+            method: "peap".to_string(),
+            phase2_auth: "mschapv2".to_string(),
+            anonymous_identity: String::new(),
+            domain_suffix: String::new(),
+            ca_mode: 0,
+            ca_cert: None,
+            client_cert: None,
+            private_key: None,
+            private_key_password: Secret::from(""),
+        }
+    }
+}
+
+impl EnterpriseOptions {
+    pub fn validate(&self) -> Result<(), String> {
+        let method = self.method.trim().to_lowercase();
+        if !matches!(method.as_str(), "peap" | "ttls" | "tls" | "fast") {
+            return Err("Unsupported EAP method".into());
+        }
+        if method != "tls"
+            && !matches!(
+                self.phase2_auth.trim().to_lowercase().as_str(),
+                "mschapv2" | "pap" | "chap" | "mschap" | "gtc"
+            )
+        {
+            return Err("Unsupported phase-2 authentication".into());
+        }
+        if self.ca_mode == 2 && self.ca_cert.as_ref().is_none_or(|c| c.is_empty()) {
+            return Err("Choose a CA certificate file or pick another option".into());
+        }
+        if method == "tls" && (self.client_cert.is_none() || self.private_key.is_none()) {
+            return Err("EAP-TLS needs a client certificate and private key".into());
+        }
+        Ok(())
+    }
+
+    pub fn is_tls(&self) -> bool {
+        self.method.trim().eq_ignore_ascii_case("tls")
+    }
+}
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum BackendCmd {
     Rescan,
@@ -205,6 +264,7 @@ pub enum BackendCmd {
         ssid: Ssid,
         identity: String,
         password: Secret,
+        options: EnterpriseOptions,
     },
     ProvideSecret {
         ssid: Ssid,
@@ -216,6 +276,7 @@ pub enum BackendCmd {
         path: String,
         identity: String,
         password: Secret,
+        options: EnterpriseOptions,
     },
 
     RetrySaved {
@@ -234,6 +295,9 @@ pub enum BackendCmd {
     ConnectHidden {
         ssid: Ssid,
         psk: Secret,
+        identity: String,
+        enterprise: bool,
+        options: EnterpriseOptions,
     },
     ExpandRow(Ssid),
     SetWifi(bool),

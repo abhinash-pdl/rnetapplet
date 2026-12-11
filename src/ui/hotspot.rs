@@ -83,6 +83,7 @@ pub(crate) fn hotspot_section_row(h: &UiHandles) -> gtk4::ListBoxRow {
             caption.add_css_class("dim-label");
             key_row.append(&caption);
             let key = gtk4::PasswordEntry::new();
+            key.add_css_class("rnet-field");
             key.set_text(psk);
             key.set_editable(false);
             key.set_show_peek_icon(true);
@@ -109,12 +110,18 @@ pub(crate) fn hotspot_section_row(h: &UiHandles) -> gtk4::ListBoxRow {
         vbox.append(&uplink_label);
 
         let ssid_entry = gtk4::Entry::new();
+        ssid_entry.add_css_class("rnet-field");
+        ssid_entry.set_icon_from_icon_name(
+            gtk4::EntryIconPosition::Primary,
+            Some("network-wireless-symbolic"),
+        );
         ssid_entry.set_placeholder_text(Some("Name"));
         ssid_entry.set_text(&h.hotspot_ssid.borrow().clone());
         UiHandles::track_entry(&h.hotspot_entries, &ssid_entry.clone().upcast());
         vbox.append(&ssid_entry);
 
         let pass_entry = gtk4::PasswordEntry::new();
+        pass_entry.add_css_class("rnet-field");
         pass_entry.set_width_chars(12);
         pass_entry.set_show_peek_icon(true);
         pass_entry.set_placeholder_text(Some("Password"));
@@ -332,6 +339,7 @@ pub(crate) fn expand_hotspot(h: &UiHandles) {
         })
         .unwrap_or(0);
     if extra > 0 {
+        h.hotspot_extra.set(extra);
         (h.grow)(extra);
     }
     if rev.is_mapped() {
@@ -347,6 +355,7 @@ pub(crate) fn expand_hotspot(h: &UiHandles) {
 }
 
 pub(crate) fn collapse_hotspot(h: &UiHandles) {
+    h.hotspot_extra.set(0);
     h.hotspot_expanded.set(false);
     h.hotspot_error.borrow_mut().take();
     let card = h.hotspot_card.borrow().clone();

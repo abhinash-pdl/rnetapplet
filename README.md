@@ -13,6 +13,8 @@ process of its own. Everything network-related happens in the popup: Wi-Fi
 (connecting, passwords, the radio and airplane mode), the hotspot, saved
 VPNs, QR-code connect, and connection details.
 
+![rnetapplet popup showing the connected network details](docs/popup.png)
+
 ## Features
 
 - Opens instantly: the popup is kept warm in the background, so a click maps an already-built window
@@ -26,12 +28,21 @@ VPNs, QR-code connect, and connection details.
 - Inline password entry: the applet acts as its own NetworkManager
   SecretAgent, so a wrong password can be retried without a dialog
 - Enterprise (802.1X) Wi-Fi: connect with an identity and password right in
-  the popup (PEAP/MSCHAPv2); if a saved enterprise network asks for its
-  password again, the popup prompts inline instead of bouncing elsewhere
+  the popup; advanced options (EAP method, phase-2 authentication,
+  anonymous identity, domain suffix, CA/client certificates for EAP-TLS)
+  live under an Advanced section in the network row, and saved enterprise
+  networks prompt inline when they ask for a password again
+- Hidden networks: join by name with open, WPA password, or enterprise
+  credentials from the popup's hidden-network card
+- Connected details now include IPv6 and BSSID, with copy buttons, plus a
+  sign-in shortcut when the connection has no internet access
+- Keyboard: `/` or Ctrl+F searches, arrow keys move between networks,
+  Enter expands the top search result, Escape clears search, collapses,
+  then closes
 - Malformed passwords are rejected before they reach NetworkManager, and
   if a connect attempt fails, the previous network is re-activated
   automatically
-- Connected details: IPv4, gateway, DNS, band, MAC, live up/down speeds
+- Connected details: IPv4, IPv6, gateway, DNS, band, BSSID, device, live up/down speeds
 - Wi-Fi and airplane-mode toggles, wired connection status
 - Hotspot creation (with name and password)
 - QR-code connect from a webcam or an image file
@@ -110,19 +121,19 @@ install it:
 
 ```sh
 curl -LO \
-  https://github.com/abhinash-pdl/rnetapplet/releases/download/v1.2.0/rnetapplet-1.2.0-x86_64-linux.tar.gz
+  https://github.com/abhinash-pdl/rnetapplet/releases/download/v1.2.1/rnetapplet-1.2.1-x86_64-linux.tar.gz
 curl -LO \
-  https://github.com/abhinash-pdl/rnetapplet/releases/download/v1.2.0/rnetapplet-1.2.0-x86_64-linux.tar.gz.sha256
-sha256sum -c rnetapplet-1.2.0-x86_64-linux.tar.gz.sha256
-tar xzf rnetapplet-1.2.0-x86_64-linux.tar.gz
-cd rnetapplet-1.2.0-x86_64-linux
+  https://github.com/abhinash-pdl/rnetapplet/releases/download/v1.2.1/rnetapplet-1.2.1-x86_64-linux.tar.gz.sha256
+sha256sum -c rnetapplet-1.2.1-x86_64-linux.tar.gz.sha256
+tar xzf rnetapplet-1.2.1-x86_64-linux.tar.gz
+cd rnetapplet-1.2.1-x86_64-linux
 sudo install -Dm755 rnetapplet /usr/bin/rnetapplet
 sudo install -Dm755 rnetapplet-popup /usr/bin/rnetapplet-popup
 sudo install -Dm644 rnetapplet.desktop /usr/share/applications/rnetapplet.desktop
 sudo install -Dm644 rnetapplet.service /usr/lib/systemd/user/rnetapplet.service
 ```
 
-On 64-bit ARM machines, use the `rnetapplet-1.2.0-aarch64-linux.tar.gz`
+On 64-bit ARM machines, use the `rnetapplet-1.2.1-aarch64-linux.tar.gz`
 asset from the same release instead (same steps, same checksum flow with
 its own `.sha256` file).
 

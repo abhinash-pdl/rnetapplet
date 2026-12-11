@@ -151,7 +151,7 @@ pub(crate) fn lock_emblem() -> gtk4::Image {
     lock.add_css_class("rnet-lock-badge");
     lock.set_halign(gtk4::Align::End);
     lock.set_valign(gtk4::Align::End);
-    lock.set_margin_bottom(3);
+    lock.set_margin_bottom(0);
     lock.set_margin_end(0);
     lock
 }
@@ -163,7 +163,7 @@ pub(crate) fn custom_lock() -> gtk4::Widget {
     area.add_css_class("rnet-lock-badge");
     area.set_halign(gtk4::Align::Start);
     area.set_valign(gtk4::Align::Start);
-    area.set_margin_top(20);
+    area.set_margin_top(23);
     area.set_margin_start(14);
     area.set_draw_func(|w, cr, _width, _height| {
         let fg = w.color();

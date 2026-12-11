@@ -203,11 +203,17 @@ pub fn route(qr: &WifiQr) -> Option<BackendCmd> {
         WifiSecurity::Open => Some(BackendCmd::ConnectHidden {
             ssid,
             psk: Secret::from(""),
+            identity: String::new(),
+            enterprise: false,
+            options: crate::state::EnterpriseOptions::default(),
         }),
         WifiSecurity::Wpa if qr.hidden => match psk {
             Some(p) => Some(BackendCmd::ConnectHidden {
                 ssid,
                 psk: Secret::from(p),
+                identity: String::new(),
+                enterprise: false,
+                options: crate::state::EnterpriseOptions::default(),
             }),
             None => Some(BackendCmd::ExpandRow(ssid)),
         },

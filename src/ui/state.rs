@@ -15,6 +15,57 @@ use crate::ui::list::refresh_list;
 pub type ActionBtn = (gtk4::Button, gtk4::Box, gtk4::Box);
 
 #[derive(Clone)]
+pub struct EnterpriseDraft {
+    pub method: String,
+    pub phase2: String,
+    pub anonymous: String,
+    pub domain: String,
+    pub ca_mode: u32,
+    pub ca_name: String,
+    pub ca_bytes: Option<Vec<u8>>,
+    pub cert_name: String,
+    pub cert_bytes: Option<Vec<u8>>,
+    pub key_name: String,
+    pub key_bytes: Option<Vec<u8>>,
+    pub key_password: String,
+}
+
+impl Default for EnterpriseDraft {
+    fn default() -> Self {
+        Self {
+            method: "peap".to_string(),
+            phase2: "mschapv2".to_string(),
+            anonymous: String::new(),
+            domain: String::new(),
+            ca_mode: 0,
+            ca_name: String::new(),
+            ca_bytes: None,
+            cert_name: String::new(),
+            cert_bytes: None,
+            key_name: String::new(),
+            key_bytes: None,
+            key_password: String::new(),
+        }
+    }
+}
+
+impl EnterpriseDraft {
+    pub fn to_options(&self) -> crate::state::EnterpriseOptions {
+        crate::state::EnterpriseOptions {
+            method: self.method.clone(),
+            phase2_auth: self.phase2.clone(),
+            anonymous_identity: self.anonymous.clone(),
+            domain_suffix: self.domain.clone(),
+            ca_mode: self.ca_mode.min(2) as u8,
+            ca_cert: self.ca_bytes.clone(),
+            client_cert: self.cert_bytes.clone(),
+            private_key: self.key_bytes.clone(),
+            private_key_password: crate::state::Secret::from(self.key_password.clone()),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct UiHandles {
     pub fit: Rc<dyn Fn()>,
 
@@ -36,6 +87,14 @@ pub(crate) struct UiHandles {
     pub pw_drafts: Rc<RefCell<HashMap<Ssid, String>>>,
     pub identity_drafts: Rc<RefCell<HashMap<Ssid, String>>>,
     pub identity_entries: Rc<RefCell<HashMap<Ssid, gtk4::Entry>>>,
+    pub eap_drafts: Rc<RefCell<HashMap<Ssid, EnterpriseDraft>>>,
+    pub eap_widgets: Rc<RefCell<Vec<gtk4::Widget>>>,
+    pub kb_focus_idx: Rc<Cell<i32>>,
+    pub scroll_tick: Rc<RefCell<Option<gtk4::TickCallbackId>>>,
+    pub fade_rows: Rc<RefCell<Vec<Ssid>>>,
+    pub force_rebuild: Rc<Cell<bool>>,
+    pub hidden_extra: Rc<Cell<i32>>,
+    pub hotspot_extra: Rc<Cell<i32>>,
     pub row_cache: Rc<RefCell<HashMap<Ssid, CachedApRow>>>,
     pub connecting: Rc<RefCell<HashMap<Ssid, Instant>>>,
     pub pw_attempt: Rc<RefCell<HashSet<Ssid>>>,
@@ -131,6 +190,7 @@ impl UiHandles {
 
     pub fn any_entry_focused(&self) -> bool {
         let mut roots = self.pw_widgets();
+        roots.extend(self.eap_widgets.borrow().iter().cloned());
         roots.extend(self.hidden_entries.borrow().iter().cloned());
         roots.extend(self.hotspot_entries.borrow().iter().cloned());
         if let Some(s) = self.search_entry.borrow().clone() {
@@ -153,6 +213,30 @@ impl UiHandles {
 
     pub fn hotspot_is_focused(&self) -> bool {
         let roots = self.hotspot_entries.borrow().clone();
+        self.focused_within(&roots)
+    }
+
+    pub fn eap_draft(&self, ssid: &Ssid) -> EnterpriseDraft {
+        self.eap_drafts
+            .borrow()
+            .get(ssid)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn store_eap_draft(&self, ssid: Ssid, draft: EnterpriseDraft) {
+        self.eap_drafts.borrow_mut().insert(ssid, draft);
+    }
+
+    pub fn track_eap_widget(&self, w: &gtk4::Widget) {
+        let mut slot = self.eap_widgets.borrow_mut();
+        if !slot.iter().any(|e| e == w) {
+            slot.push(w.clone());
+        }
+    }
+
+    pub fn eap_is_focused(&self) -> bool {
+        let roots = self.eap_widgets.borrow().clone();
         self.focused_within(&roots)
     }
 
@@ -190,6 +274,7 @@ impl UiHandles {
 
     pub fn editing_protected(&self) -> bool {
         self.typing_in_password()
+            || self.eap_is_focused()
             || self.identity_is_focused()
             || self.hidden_is_focused()
             || self.hotspot_is_focused()
@@ -197,7 +282,7 @@ impl UiHandles {
     }
 
     pub fn refresh_blocked(&self) -> bool {
-        self.editing_protected()
+        !self.force_rebuild.get() && self.editing_protected()
     }
 
     pub fn sync_scan_lock(&self) {
@@ -207,6 +292,7 @@ impl UiHandles {
             || self.hidden_is_focused()
             || self.hotspot_is_focused()
             || self.identity_is_focused()
+            || self.eap_is_focused()
             || self.pw_hovered.get();
         let was = self.scan_frozen.swap(frozen, Ordering::Relaxed);
         tracing::debug!(frozen, expanded = ?self.expanded.borrow(), "scan lock sync");
@@ -307,6 +393,7 @@ impl UiHandles {
         self.identity_drafts
             .borrow_mut()
             .retain(|k, _| live.contains(k));
+        self.eap_drafts.borrow_mut().retain(|k, _| live.contains(k));
         self.connecting.borrow_mut().retain(|k, _| live.contains(k));
         self.pending_secret_paths
             .borrow_mut()
@@ -322,6 +409,8 @@ pub(crate) fn shell_equivalent(a: &Model, b: &Model) -> bool {
         && a.activating_ssid == b.activating_ssid
         && a.active_iface == b.active_iface
         && a.active_ipv4 == b.active_ipv4
+        && a.active_ipv6 == b.active_ipv6
+        && a.active_bssid == b.active_bssid
         && a.nm_online == b.nm_online
         && a.no_internet == b.no_internet
         && a.wifi_enabled == b.wifi_enabled

@@ -69,15 +69,15 @@ window.rnet-window, window.rnet-window > .background, window.rnet-window:backdro
  .rnet-section-row:hover, .rnet-section-row:active, .rnet-section-row:selected { background-color: transparent; }
  .rnet-section { font-size: 0.76em; font-weight: 700; opacity: 0.62; }
  .rnet-row {
-     min-height: 46px;
+     min-height: 42px;
      margin: 1px 2px;
      border-radius: 10px;
      background-color: transparent;
      background-image: none;
      transition: background-color 120ms ease-in-out;
  }
- .rnet-row:hover { background-color: alpha(@theme_fg_color, 0.075); background-image: none; }
- .rnet-row:active { background-color: alpha(@theme_fg_color, 0.135); background-image: none; }
+ .rnet-row:hover { background-color: alpha(@theme_fg_color, 0.06); background-image: none; }
+ .rnet-row:active { background-color: alpha(@theme_fg_color, 0.12); background-image: none; }
  .flat { transition: background-color 120ms ease-in-out; }
  .rnet-chip {
      padding: 1px 8px;
@@ -122,6 +122,58 @@ window.rnet-window, window.rnet-window > .background, window.rnet-window:backdro
 .rnet-window entry { caret-color: @theme_fg_color; }
 .rnet-window entry > text > selection { background-color: alpha(@theme_fg_color, 0.25); color: @theme_fg_color; }
 .rnet-window entry:focus-within { border-image: radial-gradient(circle closest-corner at center calc(100% - 1px), alpha(@theme_fg_color, 0.6) 100%, transparent 100%) 2/0 0 2px; outline-color: alpha(@theme_fg_color, 0.4); box-shadow: none; }
+.rnet-field {
+    min-height: 20px;
+    padding: 7px 14px;
+    border-radius: 999px;
+    background-color: alpha(@theme_fg_color, 0.06);
+    border: 1px solid alpha(@theme_fg_color, 0.12);
+    box-shadow: none;
+}
+.rnet-window entry.rnet-field:focus-within {
+    border-image: none;
+    background-color: alpha(@theme_fg_color, 0.09);
+    border-color: alpha(@theme_selected_bg_color, 0.55);
+    outline-color: alpha(@theme_selected_bg_color, 0.35);
+    box-shadow: none;
+}
+dropdown.rnet-field {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    padding: 0;
+}
+dropdown.rnet-field > button {
+    min-height: 20px;
+    padding: 7px 14px;
+    border-radius: 999px;
+    background-color: alpha(@theme_fg_color, 0.06);
+    border: 1px solid alpha(@theme_fg_color, 0.12);
+    box-shadow: none;
+}
+dropdown.rnet-field:focus-within > button {
+    background-color: alpha(@theme_fg_color, 0.09);
+    border-color: alpha(@theme_selected_bg_color, 0.55);
+}
+.rnet-copy { min-height: 0; min-width: 0; padding: 3px; border-radius: 999px; opacity: 0.55; }
+.rnet-copy:hover { opacity: 1; background-color: alpha(@theme_fg_color, 0.10); }
+.rnet-action {
+    border-radius: 8px;
+    min-height: 0;
+    padding: 6px 14px;
+    font-size: 0.92em;
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+    transition: background-color 120ms ease-in-out;
+}
+.rnet-chev { min-height: 0; min-width: 0; padding: 4px; }
+.rnet-action:hover { background-color: alpha(@theme_fg_color, 0.10); }
+.rnet-action:active { background-color: alpha(@theme_fg_color, 0.16); }
+.rnet-action:disabled { opacity: 0.45; }
+.rnet-window button:focus-visible { outline: 2px solid alpha(@theme_selected_bg_color, 0.6); outline-offset: 1px; }
+.rnet-focused { background-color: alpha(@theme_selected_bg_color, 0.35); outline: 2px solid alpha(@theme_selected_bg_color, 0.7); outline-offset: 1px; border-radius: 8px; }
+.rnet-subtitle { font-size: 0.85em; }
 .rnet-lock-badge { background-color: @theme_base_color; border-radius: 999px; padding: 0.5px; }
 .rnet-window scrolledwindow scrollbar { background: transparent; border: none; }
 .rnet-window scrolledwindow scrollbar slider { min-width: 4px; min-height: 4px; border-radius: 999px; background-color: alpha(@theme_fg_color, 0.22); }
@@ -262,6 +314,8 @@ pub fn run(
         let pw_attempt: Rc<RefCell<HashSet<Ssid>>> = Rc::new(RefCell::new(HashSet::new()));
         let unsaved_attempt: Rc<RefCell<HashSet<Ssid>>> = Rc::new(RefCell::new(HashSet::new()));
         let hidden_expanded: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+        let hidden_extra: Rc<Cell<i32>> = Rc::new(Cell::new(0));
+        let hotspot_extra: Rc<Cell<i32>> = Rc::new(Cell::new(0));
         let hidden_closing: Rc<Cell<bool>> = Rc::new(Cell::new(false));
         let hidden_card: Rc<RefCell<Option<(gtk4::Revealer, gtk4::ListBoxRow)>>> =
             Rc::new(RefCell::new(None));
@@ -643,6 +697,9 @@ pub fn run(
                 let queued2 = queued.clone();
                 let last2 = last.clone();
                 let expanded3 = expanded2.clone();
+                let extra3 = extra_heights.clone();
+                let hidden_extra2 = hidden_extra.clone();
+                let hotspot_extra2 = hotspot_extra.clone();
                 let base3 = base2.clone();
                 let hidden_open2 = hidden_open.clone();
                 let hotspot_open2 = hotspot_open.clone();
@@ -674,7 +731,32 @@ pub fn run(
                         base3.set(list_h);
                     }
                     let (_, max_h, min_list) = scale_limits(scale.get());
-                    let want = measured.clamp(min_list + chrome.get(), max_h);
+                    let expanded_now = expanded3.borrow().clone();
+                    let extra_now = expanded_now
+                        .as_ref()
+                        .and_then(|s| extra3.borrow().get(s).copied());
+                    let effective_extra = match extra_now {
+                        Some(e) => e,
+                        None if hidden_open2.get() => hidden_extra2.get(),
+                        None if hotspot_open2.get() => hotspot_extra2.get(),
+                        None => 0,
+                    };
+                    if effective_extra > 0 && measured < max_h {
+                        base3.set((list_h - effective_extra).max(min_list));
+                    }
+                    let want = match extra_now {
+                        Some(extra) => (chrome.get() + base3.get() + extra)
+                            .clamp(min_list + chrome.get(), max_h),
+                        None if hidden_open2.get() && hidden_extra2.get() > 0 => {
+                            (chrome.get() + base3.get() + hidden_extra2.get())
+                                .clamp(min_list + chrome.get(), max_h)
+                        }
+                        None if hotspot_open2.get() && hotspot_extra2.get() > 0 => {
+                            (chrome.get() + base3.get() + hotspot_extra2.get())
+                                .clamp(min_list + chrome.get(), max_h)
+                        }
+                        None => measured.clamp(min_list + chrome.get(), max_h),
+                    };
                     let diff = want - size2.to.get();
                     if diff.abs() < MIN_HEIGHT_JITTER {
                         return;
@@ -726,6 +808,14 @@ pub fn run(
             pw_drafts: pw_drafts.clone(),
             identity_drafts: Rc::new(RefCell::new(HashMap::new())),
             identity_entries: Rc::new(RefCell::new(HashMap::new())),
+            eap_drafts: Rc::new(RefCell::new(HashMap::new())),
+            eap_widgets: Rc::new(RefCell::new(Vec::new())),
+            kb_focus_idx: Rc::new(Cell::new(-1)),
+            scroll_tick: Rc::new(RefCell::new(None)),
+            fade_rows: Rc::new(RefCell::new(Vec::new())),
+            force_rebuild: Rc::new(Cell::new(false)),
+            hidden_extra: hidden_extra.clone(),
+            hotspot_extra: hotspot_extra.clone(),
             row_cache: Rc::new(RefCell::new(HashMap::new())),
             connecting: connecting.clone(),
             pw_attempt: pw_attempt.clone(),
@@ -1088,6 +1178,18 @@ pub fn run(
                     report(false);
                     arm();
                     gtk4::glib::Propagation::Stop
+                } else if (key == Key::Down || key == Key::Up)
+                    && !h_e.typing_in_password()
+                    && !h_e.identity_is_focused()
+                    && !h_e.eap_is_focused()
+                    && !h_e.hidden_is_focused()
+                    && !h_e.hotspot_is_focused()
+                {
+                    if row::focus_adjacent_chevron(&h_e, key == Key::Down) {
+                        gtk4::glib::Propagation::Stop
+                    } else {
+                        gtk4::glib::Propagation::Proceed
+                    }
                 } else if (key == Key::slash && !h_e.any_entry_focused()) || (ctrl && key == Key::f)
                 {
                     search_e.grab_focus();
@@ -1096,6 +1198,7 @@ pub fn run(
                     gtk4::glib::Propagation::Proceed
                 }
             });
+            keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
             window.add_controller(keys);
         }
 
@@ -1401,6 +1504,7 @@ pub fn run(
                         continue;
                     }
                     *h_open.expanded.borrow_mut() = None;
+                    h_open.kb_focus_idx.set(-1);
                     h_open.focus_ssid.borrow_mut().take();
                     h_open.errors.borrow_mut().clear();
                     h_open.hidden_expanded.set(false);

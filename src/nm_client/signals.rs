@@ -101,6 +101,7 @@ async fn refresh_loop(
     frozen: Arc<std::sync::atomic::AtomicBool>,
     pending: Arc<Pending>,
 ) {
+    client.set_scan_inflight(true);
     let _budget = tokio::time::timeout(CRAWL_BUDGET, crawl_then_confirm(&client, &out)).await;
     let mut last = tokio::time::Instant::now();
     let mut last_scan_req = tokio::time::Instant::now()
@@ -165,7 +166,9 @@ async fn refresh_loop(
                     .hotspot
                     .as_ref()
                     .is_some_and(|hs| hs.active);
-                if scan && !scan_frozen && !hotspot_up {
+                let want_scan = scan
+                    || (out.borrow().aps.is_empty() && out.borrow().wifi_enabled);
+                if want_scan && !scan_frozen && !hotspot_up {
                     kick_scan(&client, &pending, &mut last_scan_req).await;
                 }
                 last = tokio::time::Instant::now();

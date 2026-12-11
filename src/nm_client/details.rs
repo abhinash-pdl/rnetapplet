@@ -6,6 +6,8 @@ use zbus::zvariant::OwnedObjectPath;
 pub struct ActiveNet {
     pub iface: Option<String>,
     pub ipv4: Option<String>,
+    pub ipv6: Option<String>,
+    pub bssid: Option<String>,
     pub bitrate_kbps: Option<u32>,
     pub gateway: Option<String>,
     pub dns: Vec<String>,
@@ -16,6 +18,8 @@ pub async fn active_details(client: &NmClient, wifi_path: Option<OwnedObjectPath
         return ActiveNet {
             iface: None,
             ipv4: None,
+            ipv6: None,
+            bssid: None,
             bitrate_kbps: None,
             gateway: None,
             dns: Vec::new(),
@@ -30,6 +34,8 @@ pub async fn active_details(client: &NmClient, wifi_path: Option<OwnedObjectPath
         return ActiveNet {
             iface: None,
             ipv4: None,
+            ipv6: None,
+            bssid: None,
             bitrate_kbps: None,
             gateway: None,
             dns: Vec::new(),
@@ -50,6 +56,11 @@ pub async fn active_details(client: &NmClient, wifi_path: Option<OwnedObjectPath
         Some(p) => read_dns(client, &p).await,
         None => Vec::new(),
     };
+    let ip6_path = dev.ip6_config().await.ok().filter(|p| p.as_str() != "/");
+    let ipv6 = match ip6_path {
+        Some(p) => read_first_address6(client, &p).await,
+        None => None,
+    };
     let wireless = uncached_proxy!(
         rusty_network_manager::WirelessProxy,
         client.system_conn(),
@@ -62,6 +73,7 @@ pub async fn active_details(client: &NmClient, wifi_path: Option<OwnedObjectPath
         ap_path = w.active_access_point().await.ok();
     }
     let mut freq_mhz = None;
+    let mut bssid = None;
     if let Some(ap_path) = ap_path.filter(|p| p.as_str() != "/")
         && let Some(ap) = uncached_proxy!(
             rusty_network_manager::AccessPointProxy,
@@ -70,10 +82,13 @@ pub async fn active_details(client: &NmClient, wifi_path: Option<OwnedObjectPath
         )
     {
         freq_mhz = ap.frequency().await.ok();
+        bssid = ap.hw_address().await.ok().filter(|s| !s.is_empty());
     }
     ActiveNet {
         iface,
         ipv4,
+        ipv6,
+        bssid,
         bitrate_kbps: bitrate,
         gateway,
         dns,
@@ -233,4 +248,32 @@ pub async fn hotspot_status(client: &NmClient) -> Result<Option<HotspotInfo>> {
         }));
     }
     Ok(None)
+}
+
+async fn read_first_address6(client: &NmClient, path: &OwnedObjectPath) -> Option<String> {
+    let proxy = uncached_proxy!(
+        rusty_network_manager::IP6ConfigProxy,
+        client.system_conn(),
+        path.clone()
+    )?;
+    let data = proxy.address_data().await.ok()?;
+    for entry in &data {
+        if let Some(zbus::zvariant::Value::Str(s)) = entry.get("address").map(|v| &**v)
+            && !s.contains(':')
+        {
+            continue;
+        } else if let Some(zbus::zvariant::Value::Str(s)) = entry.get("address").map(|v| &**v) {
+            let lower = s.to_lowercase();
+            if lower.starts_with("fe80:") {
+                continue;
+            }
+            return Some(s.to_string());
+        }
+    }
+    data.first()
+        .and_then(|first| first.get("address"))
+        .and_then(|v| match &**v {
+            zbus::zvariant::Value::Str(s) => Some(s.to_string()),
+            _ => None,
+        })
 }

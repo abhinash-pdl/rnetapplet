@@ -42,16 +42,71 @@ pub fn enterprise_profile<'a>(
     ssid: &'a str,
     identity: &'a str,
     password: &'a str,
+    opts: &'a crate::state::EnterpriseOptions,
 ) -> HashMap<&'a str, HashMap<&'a str, Value<'a>>> {
     let mut outer = open_profile(ssid);
     let mut sec = HashMap::new();
     sec.insert("key-mgmt", Value::new("wpa-eap"));
     outer.insert("802-11-wireless-security", sec);
+    let method: &'a str = match opts.method.trim().to_ascii_lowercase().as_str() {
+        "ttls" => "ttls",
+        "tls" => "tls",
+        "fast" => "fast",
+        _ => "peap",
+    };
     let mut eap = HashMap::new();
-    eap.insert("eap", Value::new(vec!["peap"]));
-    eap.insert("phase2-auth", Value::new("mschapv2"));
-    eap.insert("identity", Value::new(identity));
-    eap.insert("password", Value::new(password));
+    eap.insert("eap", Value::new(vec![method]));
+    if !opts.is_tls() {
+        eap.insert(
+            "phase2-auth",
+            Value::new(if opts.phase2_auth.trim().is_empty() {
+                "mschapv2"
+            } else {
+                opts.phase2_auth.trim()
+            }),
+        );
+    }
+    if !identity.trim().is_empty() {
+        eap.insert("identity", Value::new(identity.trim()));
+    }
+    if !password.is_empty() {
+        eap.insert("password", Value::new(password));
+    }
+    if !opts.anonymous_identity.trim().is_empty() {
+        eap.insert(
+            "anonymous-identity",
+            Value::new(opts.anonymous_identity.trim()),
+        );
+    }
+    if !opts.domain_suffix.trim().is_empty() {
+        eap.insert("domain-suffix-match", Value::new(opts.domain_suffix.trim()));
+    }
+    match opts.ca_mode {
+        1 => {
+            eap.insert("system-ca-certs", Value::new(false));
+        }
+        2 => {
+            if let Some(bytes) = &opts.ca_cert {
+                eap.insert("ca-cert", Value::new(bytes.clone()));
+            }
+            eap.insert("system-ca-certs", Value::new(false));
+        }
+        _ => {}
+    }
+    if opts.is_tls() {
+        if let Some(bytes) = &opts.client_cert {
+            eap.insert("client-cert", Value::new(bytes.clone()));
+        }
+        if let Some(bytes) = &opts.private_key {
+            eap.insert("private-key", Value::new(bytes.clone()));
+        }
+        if !opts.private_key_password.as_str().is_empty() {
+            eap.insert(
+                "private-key-password",
+                Value::new(opts.private_key_password.as_str()),
+            );
+        }
+    }
     outer.insert("802-1x", eap);
     outer
 }
@@ -83,6 +138,9 @@ pub fn validate_identity(identity: &str) -> Result<()> {
 pub fn apply_eap_settings(
     map: &mut HashMap<String, HashMap<String, zbus::zvariant::OwnedValue>>,
     identity: &str,
+    password: Option<&str>,
+    opts: &crate::state::EnterpriseOptions,
+    hidden: bool,
 ) {
     let encode =
         |v: Value<'_>| zbus::zvariant::OwnedValue::try_from(v).expect("profile value encodes");
@@ -91,10 +149,81 @@ pub fn apply_eap_settings(
         .or_default();
     sec.insert("key-mgmt".to_string(), encode(Value::new("wpa-eap")));
     sec.remove("psk");
+    if hidden {
+        let wireless = map.entry("802-11-wireless".to_string()).or_default();
+        wireless.insert("hidden".to_string(), encode(Value::new(true)));
+    }
     let eap = map.entry("802-1x".to_string()).or_default();
-    eap.insert("eap".to_string(), encode(Value::new(vec!["peap"])));
-    eap.insert("phase2-auth".to_string(), encode(Value::new("mschapv2")));
-    eap.insert("identity".to_string(), encode(Value::new(identity)));
+    for stale in [
+        "anonymous-identity",
+        "domain-suffix-match",
+        "ca-cert",
+        "client-cert",
+        "private-key",
+        "private-key-password",
+        "system-ca-certs",
+        "phase2-auth",
+    ] {
+        eap.remove(stale);
+    }
+    let method = opts.method.trim().to_lowercase();
+    eap.insert("eap".to_string(), encode(Value::new(vec![method.as_str()])));
+    if !opts.is_tls() {
+        eap.insert(
+            "phase2-auth".to_string(),
+            encode(Value::new(if opts.phase2_auth.trim().is_empty() {
+                "mschapv2"
+            } else {
+                opts.phase2_auth.trim()
+            })),
+        );
+    }
+    if !identity.trim().is_empty() {
+        eap.insert("identity".to_string(), encode(Value::new(identity.trim())));
+    }
+    if let Some(pw) = password
+        && !pw.is_empty()
+    {
+        eap.insert("password".to_string(), encode(Value::new(pw)));
+    }
+    if !opts.anonymous_identity.trim().is_empty() {
+        eap.insert(
+            "anonymous-identity".to_string(),
+            encode(Value::new(opts.anonymous_identity.trim())),
+        );
+    }
+    if !opts.domain_suffix.trim().is_empty() {
+        eap.insert(
+            "domain-suffix-match".to_string(),
+            encode(Value::new(opts.domain_suffix.trim())),
+        );
+    }
+    match opts.ca_mode {
+        1 => {
+            eap.insert("system-ca-certs".to_string(), encode(Value::new(false)));
+        }
+        2 => {
+            if let Some(bytes) = &opts.ca_cert {
+                eap.insert("ca-cert".to_string(), encode(Value::new(bytes.clone())));
+            }
+            eap.insert("system-ca-certs".to_string(), encode(Value::new(false)));
+        }
+        _ => {}
+    }
+    if opts.is_tls() {
+        if let Some(bytes) = &opts.client_cert {
+            eap.insert("client-cert".to_string(), encode(Value::new(bytes.clone())));
+        }
+        if let Some(bytes) = &opts.private_key {
+            eap.insert("private-key".to_string(), encode(Value::new(bytes.clone())));
+        }
+        if !opts.private_key_password.as_str().is_empty() {
+            eap.insert(
+                "private-key-password".to_string(),
+                encode(Value::new(opts.private_key_password.as_str())),
+            );
+        }
+    }
 }
 
 pub fn hidden_profile<'a>(
@@ -347,8 +476,16 @@ impl NmClient {
         &self,
         ssid: &str,
         psk: Secret,
+        identity: &str,
+        enterprise: bool,
+        options: &crate::state::EnterpriseOptions,
         secrets: &SecretStore,
     ) -> Result<ConnectOutcome> {
+        if enterprise {
+            return self
+                .connect_enterprise_inner(ssid, identity, psk, options, secrets, true)
+                .await;
+        }
         if !psk.is_empty() {
             validate_psk(psk.as_str())?;
         }
@@ -407,8 +544,12 @@ impl NmClient {
         &self,
         profile: &OwnedObjectPath,
         identity: &str,
+        options: &crate::state::EnterpriseOptions,
+        hidden: bool,
     ) -> Result<()> {
-        validate_identity(identity)?;
+        if !identity.trim().is_empty() {
+            validate_identity(identity)?;
+        }
         let Some(proxy) = uncached_proxy!(
             rusty_network_manager::SettingsConnectionProxy,
             self.system_conn(),
@@ -422,7 +563,7 @@ impl NmClient {
         if !map.contains_key("connection") {
             anyhow::bail!("saved profile has no connection group; refusing to rewrite it");
         }
-        apply_eap_settings(&mut map, identity.trim());
+        apply_eap_settings(&mut map, identity.trim(), None, options, hidden);
         let mut full: HashMap<&str, HashMap<&str, Value>> = HashMap::new();
         for (group, values) in &map {
             let mut row: HashMap<&str, Value> = HashMap::new();
@@ -436,7 +577,7 @@ impl NmClient {
         }
         proxy.update(full).await?;
         self.drop_profile_cache().await;
-        tracing::info!(%profile, "saved profile set to PEAP/MSCHAPv2");
+        tracing::info!(%profile, "saved profile set to enterprise");
         Ok(())
     }
 
@@ -445,22 +586,48 @@ impl NmClient {
         ssid: &str,
         identity: &str,
         password: Secret,
+        options: &crate::state::EnterpriseOptions,
         secrets: &SecretStore,
     ) -> Result<ConnectOutcome> {
-        validate_eap_password(password.as_str())?;
+        self.connect_enterprise_inner(ssid, identity, password, options, secrets, false)
+            .await
+    }
+
+    async fn connect_enterprise_inner(
+        &self,
+        ssid: &str,
+        identity: &str,
+        password: Secret,
+        options: &crate::state::EnterpriseOptions,
+        secrets: &SecretStore,
+        hidden: bool,
+    ) -> Result<ConnectOutcome> {
+        options.validate().map_err(|e| anyhow::anyhow!(e))?;
+        if !options.is_tls() {
+            validate_eap_password(password.as_str())?;
+        } else if !options.private_key_password.as_str().is_empty() {
+            validate_eap_password(options.private_key_password.as_str())?;
+        }
         let wifi = self
             .wifi_device_path()
             .await?
             .context("no Wi-Fi device found")?;
         if let Some(profile) = super::saved_profile_path(self.system_conn(), ssid).await? {
             if !identity.trim().is_empty() {
-                self.update_eap_profile(&profile, identity).await?;
+                self.update_eap_profile(&profile, identity, options, hidden)
+                    .await?;
             }
-            secrets.clear_served(&profile.to_string()).await;
-            secrets
-                .provide(&profile.to_string(), password.as_str().to_string())
-                .await;
-            let ap = self.ap_path_for_ssid(&wifi, ssid).await?;
+            if !password.as_str().is_empty() {
+                secrets.clear_served(&profile.to_string()).await;
+                secrets
+                    .provide(&profile.to_string(), password.as_str().to_string())
+                    .await;
+            }
+            let ap = if hidden {
+                root_path()?
+            } else {
+                self.ap_path_for_ssid(&wifi, ssid).await?
+            };
             let active = self.activate_profile(&wifi, &profile, &ap).await?;
             return Ok(ConnectOutcome {
                 active,
@@ -469,10 +636,24 @@ impl NmClient {
                 persist_on_success: false,
             });
         }
-        validate_identity(identity)?;
-        let ap = self.ap_path_for_ssid(&wifi, ssid).await?;
-        let profile = enterprise_profile(ssid, identity.trim(), password.as_str());
-        self.activate_new_profile(ssid, profile, &ap, Some(password.as_str()), secrets)
+        if !options.is_tls() || (identity.trim().is_empty() && options.client_cert.is_none()) {
+            validate_identity(identity)?;
+        }
+        let ap = if hidden {
+            root_path()?
+        } else {
+            self.ap_path_for_ssid(&wifi, ssid).await?
+        };
+        let mut profile = enterprise_profile(ssid, identity, password.as_str(), options);
+        if hidden && let Some(wireless) = profile.get_mut("802-11-wireless") {
+            wireless.insert("hidden", Value::new(true));
+        }
+        let staged = if password.as_str().is_empty() {
+            None
+        } else {
+            Some(password.as_str())
+        };
+        self.activate_new_profile(ssid, profile, &ap, staged, secrets)
             .await
     }
 
@@ -1066,7 +1247,8 @@ mod tests {
     }
     #[test]
     fn enterprise_profile_shape() {
-        let p = enterprise_profile("CorpNet", "alice@corp.example", "s3cret!");
+        let opts = crate::state::EnterpriseOptions::default();
+        let p = enterprise_profile("CorpNet", "alice@corp.example", "s3cret!", &opts);
         assert!(p.contains_key("802-11-wireless-security"));
         assert!(p.contains_key("802-1x"));
         let sec = &p["802-11-wireless-security"];
@@ -1104,13 +1286,80 @@ mod tests {
                 ("psk".to_string(), enc(Value::new("hunter2"))),
             ]),
         );
-        apply_eap_settings(&mut map, "alice");
+        let opts = crate::state::EnterpriseOptions::default();
+        apply_eap_settings(&mut map, "alice", Some("s3cret!"), &opts, false);
         let sec = &map["802-11-wireless-security"];
         assert!(!sec.contains_key("psk"));
         let eap = &map["802-1x"];
         assert!(eap.contains_key("identity"));
         assert!(eap.contains_key("phase2-auth"));
         assert!(map.contains_key("connection"));
+    }
+    #[test]
+    fn enterprise_tls_profile_shape() {
+        let mut opts = crate::state::EnterpriseOptions {
+            method: "tls".to_string(),
+            ca_mode: 2,
+            ca_cert: Some(vec![1, 2, 3]),
+            client_cert: Some(vec![4, 5]),
+            private_key: Some(vec![6, 7, 8]),
+            private_key_password: "keypw".into(),
+            ..Default::default()
+        };
+        assert!(opts.validate().is_ok());
+        let p = enterprise_profile("CorpNet", "alice", "", &opts);
+        let eap = &p["802-1x"];
+        assert!(!eap.contains_key("phase2-auth"));
+        assert!(!eap.contains_key("password"));
+        assert!(eap.contains_key("ca-cert"));
+        assert!(eap.contains_key("client-cert"));
+        assert!(eap.contains_key("private-key"));
+        assert!(matches!(&eap["system-ca-certs"], Value::Bool(false)));
+        opts.method = "peap".to_string();
+        opts.ca_mode = 1;
+        opts.ca_cert = None;
+        let p = enterprise_profile("CorpNet", "alice", "pw", &opts);
+        let eap = &p["802-1x"];
+        assert!(matches!(&eap["phase2-auth"], Value::Str(s) if s.as_str() == "mschapv2"));
+        assert!(matches!(&eap["system-ca-certs"], Value::Bool(false)));
+        assert!(!eap.contains_key("ca-cert"));
+        assert!(!eap.contains_key("client-cert"));
+    }
+    #[test]
+    fn enterprise_options_validation() {
+        let mut opts = crate::state::EnterpriseOptions::default();
+        assert!(opts.validate().is_ok());
+        opts.method = "bogus".to_string();
+        assert!(opts.validate().is_err());
+        opts.method = "tls".to_string();
+        assert!(opts.validate().is_err());
+        opts.method = "peap".to_string();
+        opts.phase2_auth = "bogus".to_string();
+        assert!(opts.validate().is_err());
+        opts.phase2_auth = "mschapv2".to_string();
+        opts.ca_mode = 2;
+        assert!(opts.validate().is_err());
+    }
+    #[test]
+    fn apply_eap_settings_clears_stale_tls_keys_for_peap() {
+        use zbus::zvariant::OwnedValue;
+        let enc = |v: Value<'_>| OwnedValue::try_from(v).unwrap();
+        let mut map: HashMap<String, HashMap<String, OwnedValue>> = HashMap::new();
+        map.insert(
+            "802-1x".to_string(),
+            HashMap::from([
+                ("eap".to_string(), enc(Value::new(vec!["tls"]))),
+                ("client-cert".to_string(), enc(Value::new(vec![9u8]))),
+                ("identity".to_string(), enc(Value::new("old"))),
+            ]),
+        );
+        let opts = crate::state::EnterpriseOptions::default();
+        apply_eap_settings(&mut map, "alice", None, &opts, true);
+        let eap = &map["802-1x"];
+        assert!(!eap.contains_key("client-cert"));
+        assert!(eap.contains_key("phase2-auth"));
+        let wireless = &map["802-11-wireless"];
+        assert!(matches!(&*wireless["hidden"], Value::Bool(true)));
     }
     #[test]
     fn psk_validation_rules() {

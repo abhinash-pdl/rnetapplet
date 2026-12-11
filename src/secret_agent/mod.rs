@@ -223,14 +223,28 @@ pub fn extract_identity(
         })
 }
 
-fn eap_secrets_map(password: &str) -> fdo::Result<HashMap<String, HashMap<String, OwnedValue>>> {
-    let pw = OwnedValue::try_from(zbus::zvariant::Value::new(password))
-        .map_err(|e| fdo::Error::Failed(format!("cannot encode EAP password for NM: {e}")))?;
+fn eap_secrets_map_for(
+    hints: &[String],
+    password: &str,
+) -> fdo::Result<HashMap<String, HashMap<String, OwnedValue>>> {
+    let keys: Vec<&str> = hints
+        .iter()
+        .map(|h| h.as_str())
+        .filter(|h| matches!(*h, "password" | "private-key-password"))
+        .collect();
+    let keys = if keys.is_empty() {
+        vec!["password"]
+    } else {
+        keys
+    };
+    let mut inner = HashMap::new();
+    for key in keys {
+        let pw = OwnedValue::try_from(zbus::zvariant::Value::new(password))
+            .map_err(|e| fdo::Error::Failed(format!("cannot encode EAP password for NM: {e}")))?;
+        inner.insert(key.to_string(), pw);
+    }
     let mut sec = HashMap::new();
-    sec.insert(
-        "802-1x".to_string(),
-        HashMap::from([("password".to_string(), pw)]),
-    );
+    sec.insert("802-1x".to_string(), inner);
     Ok(sec)
 }
 
@@ -255,7 +269,7 @@ impl SecretAgentImpl {
         connection: HashMap<String, HashMap<String, OwnedValue>>,
         connection_path: zbus::zvariant::OwnedObjectPath,
         setting_name: String,
-        _hints: Vec<String>,
+        hints: Vec<String>,
         flags: u32,
     ) -> fdo::Result<HashMap<String, HashMap<String, OwnedValue>>> {
         let path = connection_path.to_string();
@@ -273,7 +287,7 @@ impl SecretAgentImpl {
             let ssid = extract_ssid(&connection).unwrap_or_default();
             tracing::info!(%ssid, %setting_name, "served stored secret");
             return if enterprise {
-                eap_secrets_map(&psk)
+                eap_secrets_map_for(&hints, &psk)
             } else {
                 secrets_map(&psk)
             };
@@ -309,7 +323,7 @@ impl SecretAgentImpl {
         match tokio::time::timeout(SECRET_TIMEOUT, self.store.wait(&path)).await {
             Ok(Some(psk)) => {
                 if enterprise {
-                    eap_secrets_map(&psk)
+                    eap_secrets_map_for(&hints, &psk)
                 } else {
                     secrets_map(&psk)
                 }
@@ -444,8 +458,19 @@ mod tests {
     }
 
     #[test]
+    fn eap_secrets_map_for_hints() {
+        let m = eap_secrets_map_for(&["private-key-password".to_string()], "keypw").unwrap();
+        assert!(m["802-1x"].contains_key("private-key-password"));
+        assert!(!m["802-1x"].contains_key("password"));
+        let m2 = eap_secrets_map_for(&[], "pw").unwrap();
+        assert!(m2["802-1x"].contains_key("password"));
+        let m3 = eap_secrets_map_for(&["something-else".to_string()], "pw").unwrap();
+        assert!(m3["802-1x"].contains_key("password"));
+    }
+
+    #[test]
     fn eap_secrets_map_shape() {
-        let m = eap_secrets_map("s3cret!").expect("test map");
+        let m = eap_secrets_map_for(&["password".to_string()], "s3cret!").expect("test map");
         assert!(m.contains_key("802-1x"));
         assert!(m["802-1x"].contains_key("password"));
         assert!(!m["802-1x"].contains_key("psk"));

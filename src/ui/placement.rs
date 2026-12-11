@@ -16,6 +16,18 @@ pub(crate) fn open_editor() {
     }
 }
 
+pub(crate) fn open_url(url: &str) {
+    if let Err(e) = std::process::Command::new("xdg-open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        tracing::warn!("could not launch xdg-open: {e}");
+    }
+}
+
 pub(crate) fn output_scale_for_x(x: Option<i32>) -> i32 {
     let Some(display) = gtk4::gdk::Display::default() else {
         return 1;

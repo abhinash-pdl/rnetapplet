@@ -153,6 +153,9 @@ impl NmClient {
     pub fn scan_inflight(&self) -> bool {
         self.scan_inflight.load(Ordering::Relaxed)
     }
+    pub fn set_scan_inflight(&self, value: bool) {
+        self.scan_inflight.store(value, Ordering::Relaxed);
+    }
     pub fn scan_completed_recently(&self, within_secs: u64) -> bool {
         let completed = self.scan_completed.load(Ordering::Relaxed);
         boottime_secs()
@@ -538,6 +541,8 @@ impl NmClient {
             activating_ssid,
             active_iface: net.iface,
             active_ipv4: net.ipv4,
+            active_ipv6: net.ipv6,
+            active_bssid: net.bssid,
             active_bitrate_kbps: net.bitrate_kbps,
             active_gateway: net.gateway,
             active_dns: net.dns,

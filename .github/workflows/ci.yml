@@ -19,7 +19,7 @@ jobs:
         run: >
           pacman -Syu --noconfirm --needed base-devel git rust gtk4
           gtk4-layer-shell clang pkgconf linux-api-headers v4l-utils
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
@@ -54,7 +54,7 @@ jobs:
           ninja -C /tmp/gtk4-layer-shell/build
           sudo ninja -C /tmp/gtk4-layer-shell/build install
           sudo ldconfig
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked --features popup -- -D warnings
@@ -72,7 +72,7 @@ jobs:
       version: ${{ steps.ver.outputs.version }}
       bump: ${{ steps.ver.outputs.bump }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - id: ver
@@ -95,7 +95,7 @@ jobs:
         run: >
           pacman -Syu --noconfirm --needed base-devel git rust gtk4
           gtk4-layer-shell clang pkgconf linux-api-headers v4l-utils
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - uses: Swatinem/rust-cache@v2
       - name: build release
@@ -118,7 +118,7 @@ jobs:
           (cd "$(dirname "$DIR.tar.gz")" && sha256sum "$(basename "$DIR.tar.gz")" > "$(basename "$DIR.tar.gz").sha256")
           cat "$DIR.tar.gz.sha256"
       - name: upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dist-x86_64
           path: rnetapplet-*-x86_64-linux.tar.gz*
@@ -150,7 +150,7 @@ jobs:
           ninja -C /tmp/gtk4-layer-shell/build
           sudo ninja -C /tmp/gtk4-layer-shell/build install
           sudo ldconfig
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
       - name: build release
         run: |
@@ -172,7 +172,7 @@ jobs:
           (cd "$(dirname "$DIR.tar.gz")" && sha256sum "$(basename "$DIR.tar.gz")" > "$(basename "$DIR.tar.gz").sha256")
           cat "$DIR.tar.gz.sha256"
       - name: upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dist-aarch64
           path: rnetapplet-*-aarch64-linux.tar.gz*
@@ -184,15 +184,15 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: main
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: dist-*
           merge-multiple: true
       - name: publish release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: v${{ needs.version.outputs.version }}
           name: rnetapplet ${{ needs.version.outputs.version }}

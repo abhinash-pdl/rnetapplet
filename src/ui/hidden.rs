@@ -3,14 +3,15 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 
 use super::list::{refresh_list, request_rebuild};
-use super::row::{action_button_with, mark_connecting, section_label};
+use super::row::{action_button_with, detail_line, mark_connecting, section_label};
 use super::state::UiHandles;
 use crate::state::{BackendCmd, Ssid};
 
 pub(crate) fn hidden_form_row(h: &UiHandles) -> gtk4::ListBoxRow {
     let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    vbox.set_margin_top(10);
     vbox.set_margin_start(40);
-    vbox.set_margin_end(12);
+    vbox.set_margin_end(40);
     vbox.set_margin_bottom(10);
 
     if let Some(e) = h.hidden_error.borrow().clone() {
@@ -22,6 +23,11 @@ pub(crate) fn hidden_form_row(h: &UiHandles) -> gtk4::ListBoxRow {
     }
 
     let ssid_entry = gtk4::Entry::new();
+    ssid_entry.add_css_class("rnet-field");
+    ssid_entry.set_icon_from_icon_name(
+        gtk4::EntryIconPosition::Primary,
+        Some("network-wireless-symbolic"),
+    );
     ssid_entry.set_placeholder_text(Some("Hidden SSID"));
     UiHandles::track_entry(&h.hidden_entries, &ssid_entry.clone().upcast());
     let motion_ssid = gtk4::EventControllerMotion::new();
@@ -34,9 +40,34 @@ pub(crate) fn hidden_form_row(h: &UiHandles) -> gtk4::ListBoxRow {
         move |_| h.sync_hover(false)
     });
     ssid_entry.add_controller(motion_ssid);
+    vbox.append(&detail_line("SSID"));
     vbox.append(&ssid_entry);
 
+    let security_dd =
+        gtk4::DropDown::from_strings(&["WPA/WPA2/WPA3", "Open network", "Enterprise (802.1X)"]);
+    security_dd.set_selected(0);
+    security_dd.add_css_class("rnet-field");
+    UiHandles::track_entry(&h.hidden_entries, &security_dd.clone().upcast());
+    vbox.append(&detail_line("Security"));
+    vbox.append(&security_dd);
+
+    let identity_entry = gtk4::Entry::new();
+    identity_entry.add_css_class("rnet-field");
+    identity_entry.set_icon_from_icon_name(
+        gtk4::EntryIconPosition::Primary,
+        Some("system-user-symbolic"),
+    );
+    identity_entry.set_width_chars(12);
+    identity_entry.set_placeholder_text(Some("Identity (username)"));
+    UiHandles::track_entry(&h.hidden_entries, &identity_entry.clone().upcast());
+    let identity_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    identity_box.append(&detail_line("Identity"));
+    identity_box.append(&identity_entry);
+    identity_box.set_visible(false);
+    vbox.append(&identity_box);
+
     let pass_entry = gtk4::PasswordEntry::new();
+    pass_entry.add_css_class("rnet-field");
     pass_entry.set_width_chars(12);
     pass_entry.set_show_peek_icon(true);
     pass_entry.set_placeholder_text(Some("Password"));
@@ -51,7 +82,25 @@ pub(crate) fn hidden_form_row(h: &UiHandles) -> gtk4::ListBoxRow {
         move |_| h.sync_hover(false)
     });
     pass_entry.add_controller(motion_pass);
+    let password_label = detail_line("Password");
+    vbox.append(&password_label);
     vbox.append(&pass_entry);
+
+    {
+        let identity_box = identity_box.clone();
+        let identity_entry = identity_entry.clone();
+        let pass_entry = pass_entry.clone();
+        let password_label = password_label.clone();
+        security_dd.connect_notify_local(Some("selected"), move |dd, _| {
+            let idx = dd.selected();
+            identity_box.set_visible(idx == 2);
+            pass_entry.set_visible(idx != 1);
+            password_label.set_visible(idx != 1);
+            if idx == 2 {
+                identity_entry.grab_focus();
+            }
+        });
+    }
 
     let btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     btn_row.set_halign(gtk4::Align::End);
@@ -59,11 +108,19 @@ pub(crate) fn hidden_form_row(h: &UiHandles) -> gtk4::ListBoxRow {
         let h = h.clone();
         let ssid_w = ssid_entry.downgrade();
         let pass_w = pass_entry.downgrade();
+        let identity_w = identity_entry.downgrade();
+        let security_w = security_dd.downgrade();
         move || {
             let Some(ssid_entry) = ssid_w.upgrade() else {
                 return;
             };
             let Some(pass_entry) = pass_w.upgrade() else {
+                return;
+            };
+            let Some(identity_entry) = identity_w.upgrade() else {
+                return;
+            };
+            let Some(security_dd) = security_w.upgrade() else {
                 return;
             };
             let ssid = Ssid::from(ssid_entry.text().trim().to_string());
@@ -72,8 +129,20 @@ pub(crate) fn hidden_form_row(h: &UiHandles) -> gtk4::ListBoxRow {
                 request_rebuild(&h);
                 return;
             }
+            let enterprise = security_dd.selected() == 2;
+            let identity = identity_entry.text().trim().to_string();
+            if enterprise && identity.is_empty() {
+                *h.hidden_error.borrow_mut() = Some("Enter identity".into());
+                request_rebuild(&h);
+                return;
+            }
             let psk = pass_entry.text().to_string();
-            if !psk.is_empty() && psk.len() < 8 {
+            if enterprise && psk.is_empty() {
+                *h.hidden_error.borrow_mut() = Some("Enter password".into());
+                request_rebuild(&h);
+                return;
+            }
+            if !enterprise && !psk.is_empty() && psk.len() < 8 {
                 *h.hidden_error.borrow_mut() = Some("Password needs at least 8 characters".into());
                 request_rebuild(&h);
                 return;
@@ -84,6 +153,9 @@ pub(crate) fn hidden_form_row(h: &UiHandles) -> gtk4::ListBoxRow {
             let _ = h.cmd_tx.try_send(BackendCmd::ConnectHidden {
                 ssid,
                 psk: psk.into(),
+                identity,
+                enterprise,
+                options: crate::state::EnterpriseOptions::default(),
             });
         }
     });
@@ -103,6 +175,14 @@ pub(crate) fn hidden_form_row(h: &UiHandles) -> gtk4::ListBoxRow {
     {
         let submit = submit.clone();
         pass_entry.connect_activate(move |_| submit());
+    }
+    {
+        let submit = submit.clone();
+        let pass_entry = pass_entry.clone();
+        identity_entry.connect_activate(move |_| {
+            pass_entry.grab_focus();
+            let _ = &submit;
+        });
     }
 
     let row = gtk4::ListBoxRow::new();
@@ -166,6 +246,7 @@ pub(crate) fn expand_hidden(h: &UiHandles) {
         })
         .unwrap_or(0);
     if extra > 0 {
+        h.hidden_extra.set(extra);
         (h.grow)(extra);
     }
     if rev.is_mapped() {
@@ -181,6 +262,7 @@ pub(crate) fn expand_hidden(h: &UiHandles) {
 }
 
 pub(crate) fn collapse_hidden(h: &UiHandles) {
+    h.hidden_extra.set(0);
     h.hidden_expanded.set(false);
     h.hidden_error.borrow_mut().take();
     let card = h.hidden_card.borrow().clone();

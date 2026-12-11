@@ -137,6 +137,37 @@ pub(crate) fn update_strengths(h: &UiHandles, m: &Model) {
     }
 }
 
+pub(crate) fn animate_row_shift(row: &gtk4::ListBoxRow, delta: i32, fade: bool) {
+    let span = crate::ui::motion::reveal_ms();
+    if span == 0 || delta == 0 {
+        return;
+    }
+    if fade {
+        row.set_opacity(0.0);
+    }
+    row.set_margin_top(delta);
+    let t0 = crate::ui::motion::now_ms();
+    let span_f = span as f64;
+    let w = row.clone();
+    w.clone().add_tick_callback(move |_, _| {
+        let p = ((crate::ui::motion::now_ms() - t0) as f64 / span_f).clamp(0.0, 1.0);
+        let eased = crate::ui::motion::ease_out_cubic(p);
+        if fade {
+            w.set_opacity(eased);
+        }
+        if p >= 1.0 {
+            if fade {
+                w.set_opacity(1.0);
+            }
+            w.set_margin_top(0);
+            gtk4::glib::ControlFlow::Break
+        } else {
+            w.set_margin_top((delta as f64 * (1.0 - eased)).round() as i32);
+            gtk4::glib::ControlFlow::Continue
+        }
+    });
+}
+
 pub(crate) fn reorder_rows(h: &UiHandles, wanted: &[Ssid]) -> bool {
     let rows = h.rows.borrow();
     if rows.is_empty() {
@@ -177,11 +208,39 @@ pub(crate) fn reorder_rows(h: &UiHandles, wanted: &[Ssid]) -> bool {
         .iter()
         .find(|(_, r)| r.is_focus())
         .map(|(_, r)| r.clone());
+    let saved_scroll = h.scroll.vadjustment().value();
+    let mut before: HashMap<Ssid, i32> = HashMap::new();
+    for (_, ssid) in &slots {
+        if let Some(row) = rows.get(ssid)
+            && let Some(bounds) = row.compute_bounds(&h.list)
+        {
+            before.insert(ssid.clone(), bounds.y().round() as i32);
+        }
+    }
     for (i, _) in &slots {
         h.list.remove(&children[*i]);
     }
     for (n, (i, _)) in slots.iter().enumerate() {
         h.list.insert(&reordered[n], *i as i32);
+    }
+    {
+        let adj = h.scroll.vadjustment();
+        let page = adj.page_size();
+        let (_, natural, _, _) = h
+            .list
+            .measure(gtk4::Orientation::Vertical, h.scroll.width());
+        let max = (natural as f64 - page).max(0.0);
+        adj.set_value(saved_scroll.clamp(adj.lower(), max));
+    }
+    for ssid in wanted {
+        if let (Some(row), Some(old_y)) = (rows.get(ssid), before.get(ssid))
+            && let Some(bounds) = row.compute_bounds(&h.list)
+        {
+            let delta = *old_y - bounds.y().round() as i32;
+            if delta != 0 {
+                animate_row_shift(row, delta, false);
+            }
+        }
     }
     if let Some(row) = focus
         && reordered.contains(&row)
@@ -263,8 +322,11 @@ pub(crate) fn apply_model(h: &UiHandles, m: Arc<Model>) {
         *h.pending_model.borrow_mut() = Some(m);
         let h2 = h.clone();
         gtk4::glib::timeout_add_local_once(std::time::Duration::from_secs(2), move || {
-            if h2.pending_model.borrow().is_none() || h2.refresh_blocked() || !h2.visible.get() {
+            if h2.pending_model.borrow().is_none() || !h2.visible.get() {
                 return;
+            }
+            if h2.refresh_blocked() {
+                h2.force_rebuild.set(true);
             }
             request_rebuild(&h2);
         });
@@ -278,6 +340,17 @@ pub(crate) fn apply_model(h: &UiHandles, m: Arc<Model>) {
     ingest(h, m);
     let structural = structural_change(&old, &h.model.borrow());
     if structural {
+        if old.active_ssid != h.model.borrow().active_ssid {
+            let mut fades = h.fade_rows.borrow_mut();
+            if let Some(was) = &old.active_ssid {
+                fades.push(was.clone());
+            }
+            if let Some(now) = &h.model.borrow().active_ssid
+                && Some(now) != old.active_ssid.as_ref()
+            {
+                fades.push(now.clone());
+            }
+        }
         request_rebuild(h);
         return;
     }
@@ -347,6 +420,7 @@ pub(crate) fn reset_rows(h: &UiHandles) {
 }
 
 pub(crate) fn teardown(h: &UiHandles) {
+    h.kb_focus_idx.set(-1);
     h.row_cache.borrow_mut().clear();
     reset_rows(h);
     while let Some(child) = h.list.first_child() {
@@ -390,16 +464,20 @@ pub(crate) fn restore_focus(h: &UiHandles) {
     }
 
     if entry.is_mapped() {
-        entry.grab_focus();
+        super::row::grab_focus_keep_scroll(h, entry.upcast_ref());
+        super::row::ensure_expanded_visible(h, ssid);
         return;
     }
     let done = std::cell::Cell::new(false);
+    let h2 = h.clone();
+    let ssid_owned = ssid.clone();
     entry.connect_map(move |w| {
         if done.get() || !w.is_mapped() {
             return;
         }
         done.set(true);
-        w.grab_focus();
+        super::row::grab_focus_keep_scroll(&h2, w.upcast_ref());
+        super::row::ensure_expanded_visible(&h2, &ssid_owned);
     });
 }
 
@@ -427,11 +505,17 @@ pub(crate) fn visible<'a>(m: &'a Model, query: &str) -> Visible<'a> {
 }
 
 pub(crate) fn refresh_list(h: &UiHandles) {
-    tracing::debug!(blocked = h.refresh_blocked(), "refresh_list invoked");
+    let forced = h.force_rebuild.get();
+    tracing::debug!(
+        blocked = h.refresh_blocked(),
+        forced,
+        "refresh_list invoked"
+    );
     if h.refresh_blocked() {
         h.pending_rebuild.set(true);
         return;
     }
+    h.force_rebuild.set(false);
 
     if h.in_refresh.get() {
         h.pending_rebuild.set(true);
@@ -456,6 +540,26 @@ pub(crate) fn refresh_list(h: &UiHandles) {
     let exp = h.expanded.borrow().clone();
     let errs = h.errors.borrow();
     let v = visible(&m, &q);
+    if let Some(exp_ssid) = &exp {
+        let still_visible = v.connected.map(|a| &a.ssid) == Some(exp_ssid)
+            || v.available.iter().any(|a| &a.ssid == exp_ssid);
+        if !still_visible {
+            *h.expanded.borrow_mut() = None;
+            if h.focus_ssid.borrow().as_ref() == Some(exp_ssid) {
+                h.focus_ssid.borrow_mut().take();
+            }
+            h.extra_heights.borrow_mut().remove(exp_ssid);
+        }
+    }
+    {
+        let mut live: HashSet<&str> = v.available.iter().map(|a| a.ssid.as_str()).collect();
+        if let Some(c) = v.connected {
+            live.insert(c.ssid.as_str());
+        }
+        h.extra_heights
+            .borrow_mut()
+            .retain(|ssid, _| live.contains(ssid.as_str()));
+    }
     let se = expander(h);
 
     if h.hidden_expanded.get() || h.hidden_closing.get() {
@@ -526,6 +630,8 @@ pub(crate) fn refresh_list(h: &UiHandles) {
             ActiveInfo {
                 iface: m.active_iface.as_deref(),
                 ipv4: m.active_ipv4.as_deref(),
+                ipv6: m.active_ipv6.as_deref(),
+                bssid: m.active_bssid.as_deref(),
                 gateway: m.active_gateway.as_deref(),
                 dns: (!dns.is_empty()).then_some(dns.as_str()),
                 freq_mhz: m.active_freq_mhz,
@@ -759,6 +865,14 @@ pub(crate) fn refresh_list(h: &UiHandles) {
                     .1
                     .max(0);
                 (h.grow)(extra);
+            }
+        }
+    }
+    let fades = std::mem::take(&mut *h.fade_rows.borrow_mut());
+    if crate::ui::motion::reveal_ms() > 0 {
+        for ssid in &fades {
+            if let Some(row) = h.rows.borrow().get(ssid).cloned() {
+                animate_row_shift(&row, -28, true);
             }
         }
     }

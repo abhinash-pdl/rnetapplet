@@ -139,7 +139,13 @@ impl ksni::Tray for RnetTray {
     fn menu(&self) -> Vec<ksni::menu::MenuItem<Self>> {
         use ksni::menu::*;
         let wifi_on = self.model.wifi_enabled;
-        vec![
+        let hotspot = self.model.hotspot.clone();
+        let hotspot_active = hotspot.as_ref().is_some_and(|h| h.active);
+        let hotspot_saved = hotspot
+            .as_ref()
+            .filter(|h| h.psk.is_some())
+            .map(|h| (h.ssid.clone(), h.psk.clone().unwrap()));
+        let mut items: Vec<MenuItem<Self>> = vec![
             StandardItem {
                 label: "Open".into(),
                 icon_name: "network-wireless".into(),
@@ -157,7 +163,42 @@ impl ksni::Tray for RnetTray {
                 ..Default::default()
             }
             .into(),
-            MenuItem::Separator,
+            StandardItem {
+                label: "Rescan".into(),
+                icon_name: "view-refresh-symbolic".into(),
+                activate: Box::new(|tray: &mut Self| tray.emit(BackendCmd::Rescan)),
+                ..Default::default()
+            }
+            .into(),
+        ];
+        if hotspot_active {
+            items.push(
+                StandardItem {
+                    label: "Stop Hotspot".into(),
+                    icon_name: "network-wireless-hotspot-symbolic".into(),
+                    activate: Box::new(|tray: &mut Self| tray.emit(BackendCmd::StopHotspot)),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        } else if let Some((ssid, psk)) = hotspot_saved {
+            items.push(
+                StandardItem {
+                    label: "Start Hotspot".into(),
+                    icon_name: "network-wireless-hotspot-symbolic".into(),
+                    activate: Box::new(move |tray: &mut Self| {
+                        tray.emit(BackendCmd::CreateHotspot {
+                            ssid: ssid.clone(),
+                            psk: psk.clone(),
+                        });
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        items.push(MenuItem::Separator);
+        items.extend(vec![
             StandardItem {
                 label: "Quit".into(),
                 icon_name: "application-exit".into(),
@@ -165,7 +206,8 @@ impl ksni::Tray for RnetTray {
                 ..Default::default()
             }
             .into(),
-        ]
+        ]);
+        items
     }
 }
 const TRAY_RETRY_INITIAL: Duration = Duration::from_secs(2);
