@@ -1,6 +1,7 @@
 mod auto;
 mod nm_client;
 mod secret_agent;
+mod session;
 mod state;
 mod tray;
 use anyhow::Result;
@@ -711,6 +712,7 @@ async fn backend_main(
         tray_ev_tx: &async_channel::Sender<tray::TrayEvent>,
         visible: &Arc<AtomicBool>,
         pos: Option<(i32, i32)>,
+        prewarm: bool,
     ) -> Option<PopupProc> {
         let exe = std::env::current_exe().ok()?;
         let sibling = exe.parent().map(|d| d.join("rnetapplet-popup"));
@@ -719,9 +721,34 @@ async fn backend_main(
             None => tokio::process::Command::new("rnetapplet-popup"),
         };
         child.arg("--popup-child");
+        if prewarm {
+            child.arg("--prewarm");
+        }
         child.env("MALLOC_TRIM_THRESHOLD_", "65536");
         child.env("MALLOC_MMAP_THRESHOLD_", "131072");
         child.env("MALLOC_ARENA_MAX", "2");
+        if let Some(target) = session::resolve().await {
+            child.env("WAYLAND_DISPLAY", &target.wayland_display);
+            child.env("XDG_SESSION_TYPE", "wayland");
+            child.env("GDK_BACKEND", "wayland");
+            match &target.display {
+                Some(display) => {
+                    child.env("DISPLAY", display);
+                }
+                None => {
+                    child.env_remove("DISPLAY");
+                }
+            }
+            if let Some(desktop) = &target.xdg_current_desktop {
+                child.env("XDG_CURRENT_DESKTOP", desktop);
+            }
+            if let Some(bus) = &target.dbus_session_bus_address {
+                child.env("DBUS_SESSION_BUS_ADDRESS", bus);
+            }
+            if let Some(runtime) = &target.xdg_runtime_dir {
+                child.env("XDG_RUNTIME_DIR", runtime);
+            }
+        }
         if let Some((x, y)) = pos {
             child
                 .arg("--popup-x")
@@ -739,10 +766,19 @@ async fn backend_main(
         let mut stdin = child.stdin.take()?;
         let stdout = child.stdout.take()?;
         let tray_ev_tx = tray_ev_tx.clone();
+        let visible_reader = visible.clone();
         tokio::spawn(async move {
             use tokio::io::AsyncBufReadExt as _;
             let mut lines = tokio::io::BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line)
+                    && let Some(vis) = value
+                        .get("PopupVisibility")
+                        .and_then(serde_json::Value::as_bool)
+                {
+                    visible_reader.store(vis, Ordering::Relaxed);
+                    continue;
+                }
                 if let Ok(cmd) = serde_json::from_str::<state::BackendCmd>(&line)
                     && tray_ev_tx.send(cmd).await.is_err()
                 {
@@ -751,17 +787,12 @@ async fn backend_main(
             }
         });
         let initial = state::UiEvent::Model(watch_rx.borrow().clone());
-        if let state::UiEvent::Model(m) = &initial {
-            tracing::info!(
-                hs_active = m.hotspot.as_ref().map(|h| h.active).unwrap_or(false),
-                aps = m.aps.len(),
-                "popup spawned with model"
-            );
-        }
         if write_event(&mut stdin, &initial).await.is_err() {
             return None;
         }
-        visible.store(true, Ordering::Relaxed);
+        if !prewarm {
+            visible.store(true, Ordering::Relaxed);
+        }
         Some(PopupProc { child, stdin })
     }
     let popup_manager = {
@@ -769,8 +800,10 @@ async fn backend_main(
         let tray_ev_tx = tray_ev_tx.clone();
         let popup_visible = popup_visible.clone();
         tokio::spawn(async move {
-            let mut proc: Option<PopupProc> = None;
+            let mut proc: Option<PopupProc>;
             let mut last_popup_hs = false;
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            proc = spawn_popup(&watch_rx, &tray_ev_tx, &popup_visible, None, true).await;
             loop {
                 if let Some(p) = proc.as_mut() {
                     match p.child.try_wait() {
@@ -784,15 +817,26 @@ async fn backend_main(
                 tokio::select! {
                     r = toggle_rx.recv() => {
                         let Ok(pos) = r else { break };
-                        match proc.take() {
-                            Some(mut p) => {
-                                let _ = p.child.start_kill();
-                                let _ = p.child.wait().await;
-                                popup_visible.store(false, Ordering::Relaxed);
-                            }
-                            None => {
-                                proc = spawn_popup(&watch_rx, &tray_ev_tx, &popup_visible, pos).await;
-                            }
+                        let ev = state::UiEvent::Toggle {
+                            x: pos.map(|p| p.0),
+                            y: pos.map(|p| p.1),
+                        };
+                        let mut reused = false;
+                        if let Some(p) = proc.as_mut()
+                            && write_event(&mut p.stdin, &ev).await.is_ok()
+                        {
+                            reused = true;
+                        }
+                        if !reused {
+                            popup_visible.store(false, Ordering::Relaxed);
+                            proc = spawn_popup(
+                                &watch_rx,
+                                &tray_ev_tx,
+                                &popup_visible,
+                                pos,
+                                false,
+                            )
+                            .await;
                         }
                     }
                     r = model_feed_rx.recv() => {
@@ -1482,6 +1526,7 @@ async fn backend_main(
                                                                         info!("theme change, re-emitting tray icon");
                                                                         refresher.request(nm_client::signals::Cmd::Refresh);
                                                                     }
+                                                                    state::BackendCmd::PopupVisibility(_) => {}
                                                                     state::BackendCmd::Quit => break,
                                                                 }
                                                             }

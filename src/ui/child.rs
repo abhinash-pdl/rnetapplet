@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicBool;
 use super::run;
 use crate::state::{BackendCmd, Model, UiEvent};
 
-pub(crate) fn run_popup_child(pos: Option<(i32, i32)>) -> anyhow::Result<()> {
+pub(crate) fn run_popup_child(pos: Option<(i32, i32)>, prewarm: bool) -> anyhow::Result<()> {
     let ppid = std::os::unix::process::parent_id();
     std::thread::spawn(move || {
         loop {
@@ -27,6 +27,13 @@ pub(crate) fn run_popup_child(pos: Option<(i32, i32)>) -> anyhow::Result<()> {
         })
         .map(|m| m.as_ref().clone())
         .unwrap_or_else(Model::empty);
+
+    let (toggle_tx, toggle_rx) = async_channel::bounded::<Option<(i32, i32)>>(4);
+    if !prewarm {
+        let _ = toggle_tx.try_send(pos);
+    }
+    let toggle_tx_stdin = toggle_tx.clone();
+
     let (ev_tx, ev_rx) = async_channel::bounded::<UiEvent>(64);
     std::thread::spawn(move || {
         use std::io::BufRead as _;
@@ -43,6 +50,12 @@ pub(crate) fn run_popup_child(pos: Option<(i32, i32)>) -> anyhow::Result<()> {
             let Ok(ev) = serde_json::from_str::<UiEvent>(&line) else {
                 continue;
             };
+            if let UiEvent::Toggle { x, y } = ev {
+                if toggle_tx_stdin.try_send(x.zip(y)).is_err() {
+                    tracing::debug!("popup toggle queue full; dropping toggle");
+                }
+                continue;
+            }
             match ev_tx.try_send(ev) {
                 Ok(()) => {}
                 Err(async_channel::TrySendError::Full(_)) => {
@@ -69,13 +82,11 @@ pub(crate) fn run_popup_child(pos: Option<(i32, i32)>) -> anyhow::Result<()> {
             let _ = guard.flush();
         }
     });
-    let (_toggle_keep, toggle_rx) = async_channel::bounded::<Option<(i32, i32)>>(4);
-    let _ = _toggle_keep.try_send(pos);
     let (_quit_keep, quit_rx) = async_channel::bounded::<()>(2);
-    let visible = Arc::new(AtomicBool::new(true));
+    let visible = Arc::new(AtomicBool::new(false));
     let frozen = Arc::new(AtomicBool::new(false));
     run(
-        initial, ev_rx, toggle_rx, quit_rx, cmd_tx, visible, frozen, true,
+        initial, ev_rx, toggle_rx, quit_rx, cmd_tx, visible, frozen, false,
     );
     Ok(())
 }

@@ -22,7 +22,7 @@ use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 
 use list::{apply_model, refresh_list, request_rebuild};
-use placement::{hide_popup, open_editor, output_scale_for_x, place_near};
+use placement::{hide_popup, open_editor, output_scale_for_x, place_default, place_near};
 use row::flat_icon_button;
 use state::UiHandles;
 use theme::{header_icon_px, themed_icon};
@@ -40,38 +40,64 @@ use motion::{MIN_HEIGHT_JITTER, SizeAnim};
 
 const CSS: &str = "
 window.rnet-window, window.rnet-window > .background, window.rnet-window:backdrop, window.rnet-window:backdrop > .background, window.rnet-window.background, window.rnet-window.background:backdrop { background-color: transparent; background-image: none; box-shadow: none; border: none; border-radius: 0; }
-.rnet-card { background-color: @theme_bg_color; border-radius: 12px; padding: 8px 6px; }
+.rnet-card {
+    background-color: alpha(@theme_bg_color, 0.94);
+    background-image: linear-gradient(180deg, alpha(@theme_fg_color, 0.05), alpha(@theme_fg_color, 0.0) 16%);
+    border: 1px solid alpha(@theme_fg_color, 0.10);
+    border-radius: 16px;
+    padding: 10px 8px;
+    box-shadow: 0 8px 28px 0 rgba(0, 0, 0, 0.38);
+}
  .rnet-window list, .rnet-window listview { background-color: transparent; }
  .rnet-window scrolledwindow > overshoot { background: transparent; box-shadow: none; }
  .rnet-window image { opacity: 1; }
- .rnet-title { margin: 0; }
+ .rnet-header { padding: 2px 2px 6px; }
+ .rnet-title { margin: 0; font-weight: 700; font-size: 1.08em; }
  .rnet-window spinner { color: @theme_fg_color; }
- .rnet-hbtn { min-height: 20px; min-width: 24px; padding: 2px 4px; margin: 0; }
+ .rnet-hbtn {
+     min-height: 28px;
+     min-width: 28px;
+     padding: 4px;
+     margin: 0;
+     border-radius: 999px;
+     transition: background-color 120ms ease-in-out;
+ }
  .rnet-hbtn > image { -gtk-icon-size: 16px; }
+ .rnet-hbtn:hover { background-color: alpha(@theme_fg_color, 0.10); }
+ .rnet-hbtn:active { background-color: alpha(@theme_fg_color, 0.16); }
  .rnet-section-row { background-color: transparent; }
  .rnet-section-row:hover, .rnet-section-row:active, .rnet-section-row:selected { background-color: transparent; }
- .rnet-row { min-height: 48px; margin: 1px 0; border-radius: 6px; background-color: @theme_bg_color; background-image: none; }
- .rnet-row:hover { background-color: alpha(@theme_fg_color, 0.08); background-image: none; }
- .rnet-row:active { background-color: alpha(@theme_fg_color, 0.13); background-image: none; }
+ .rnet-section { font-size: 0.76em; font-weight: 700; opacity: 0.62; }
+ .rnet-row {
+     min-height: 46px;
+     margin: 1px 2px;
+     border-radius: 10px;
+     background-color: transparent;
+     background-image: none;
+     transition: background-color 120ms ease-in-out;
+ }
+ .rnet-row:hover { background-color: alpha(@theme_fg_color, 0.075); background-image: none; }
+ .rnet-row:active { background-color: alpha(@theme_fg_color, 0.135); background-image: none; }
  .flat { transition: background-color 120ms ease-in-out; }
  .rnet-chip {
-     padding: 1px 7px;
+     padding: 1px 8px;
      margin-left: 2px;
-     border-radius: 10px;
+     border-radius: 999px;
      background-image: none;
-     background-color: alpha(@theme_fg_color, 0.14);
-     color: @theme_fg_color;
-     font-size: 0.8em;
-     font-weight: bold;
+     background-color: alpha(@theme_selected_bg_color, 0.24);
+     color: alpha(@theme_fg_color, 0.92);
+     font-size: 0.78em;
+     font-weight: 700;
  }
  .rnet-chip-saved {
-     padding: 1px 7px;
+     padding: 1px 8px;
      margin-left: 2px;
-     border-radius: 10px;
+     border-radius: 999px;
      background-image: none;
      background-color: alpha(@theme_fg_color, 0.09);
-     color: alpha(@theme_fg_color, 0.75);
-     font-size: 0.8em;
+     color: alpha(@theme_fg_color, 0.70);
+     font-size: 0.78em;
+     font-weight: 700;
  }
  .rnet-popover { padding: 14px; }
  .rnet-hotspot-key { font-family: monospace; }
@@ -80,17 +106,25 @@ window.rnet-window, window.rnet-window > .background, window.rnet-window:backdro
  .disconnect-label { color: @error_color; }
  .rnet-social-row { background-image: none; }
 .rnet-qr { padding-left: 10px; padding-right: 10px; }
+.rnet-toolbar { padding: 2px 0 6px; }
 .rnet-hotspot-toggle { border-radius: 999px; padding: 0; }
 .rnet-hotspot-toggle.active {
     background-color: alpha(@theme_selected_bg_color, 0.32);
     color: @theme_selected_fg_color;
     box-shadow: none;
 }
-.rnet-toolbar entry { min-height: 8px; padding-top: 0; padding-bottom: 0; }
+.rnet-toolbar entry {
+    min-height: 8px;
+    padding-top: 0;
+    padding-bottom: 0;
+    border-radius: 999px;
+}
 .rnet-window entry { caret-color: @theme_fg_color; }
 .rnet-window entry > text > selection { background-color: alpha(@theme_fg_color, 0.25); color: @theme_fg_color; }
 .rnet-window entry:focus-within { border-image: radial-gradient(circle closest-corner at center calc(100% - 1px), alpha(@theme_fg_color, 0.6) 100%, transparent 100%) 2/0 0 2px; outline-color: alpha(@theme_fg_color, 0.4); box-shadow: none; }
 .rnet-lock-badge { background-color: @theme_base_color; border-radius: 999px; padding: 0.5px; }
+.rnet-window scrolledwindow scrollbar { background: transparent; border: none; }
+.rnet-window scrolledwindow scrollbar slider { min-width: 4px; min-height: 4px; border-radius: 999px; background-color: alpha(@theme_fg_color, 0.22); }
 ";
 
 fn measure_chrome(
@@ -207,6 +241,13 @@ pub fn run(
         let popup_visible = popup_visible.clone();
         let scan_frozen = scan_frozen.clone();
 
+        let report_vis: Rc<dyn Fn(bool)> = {
+            let tx = cmd_tx.clone();
+            Rc::new(move |vis| {
+                let _ = tx.try_send(BackendCmd::PopupVisibility(vis));
+            })
+        };
+
         let model = Rc::new(RefCell::new(Arc::new(initial.clone())));
         let query = Rc::new(RefCell::new(String::new()));
         let visible = Rc::new(Cell::new(false));
@@ -255,6 +296,30 @@ pub fn run(
         let hide_gen: Rc<Cell<u64>> = Rc::new(Cell::new(0));
         let pending_height: Rc<Cell<i32>> = Rc::new(Cell::new(0));
         let pending_rebuild = Rc::new(Cell::new(false));
+
+        let idle_secs: u32 = std::env::var("RNETAPPLET_POPUP_IDLE_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(180);
+        let arm_idle = {
+            let app = app.clone();
+            let vis = visible.clone();
+            let generation = hide_gen.clone();
+            Rc::new(move || {
+                if idle_secs == 0 {
+                    return;
+                }
+                let seen = generation.get();
+                let app = app.clone();
+                let vis = vis.clone();
+                let gen_now = generation.clone();
+                gtk4::glib::timeout_add_seconds_local_once(idle_secs, move || {
+                    if !vis.get() && gen_now.get() == seen {
+                        app.quit();
+                    }
+                });
+            })
+        };
 
         let window = gtk4::ApplicationWindow::new(app);
         window.set_title(Some("Networks"));
@@ -728,6 +793,8 @@ pub fn run(
             let hide_gen_c = hide_gen.clone();
             let h_c = h.clone();
             let app_c = app.clone();
+            let report = report_vis.clone();
+            let arm = arm_idle.clone();
             window.connect_close_request(move |_| {
                 if exit_on_close {
                     tracing::info!("popup child closing");
@@ -739,6 +806,8 @@ pub fn run(
                     hide_popup(&window_c, &revealer_c, &size_c, &visible, &hide_gen_c);
                     (h_c.grow_by)(i32::MIN);
                     list::schedule_teardown(&h_c);
+                    report(false);
+                    arm();
                 }
                 gtk4::glib::Propagation::Stop
             });
@@ -753,6 +822,8 @@ pub fn run(
             let hide_gen_b = hide_gen.clone();
             let h_b = h.clone();
             let app_b = app.clone();
+            let report = report_vis.clone();
+            let arm = arm_idle.clone();
             let gesture = gtk4::GestureClick::new();
             gesture.connect_pressed(move |_, _, _, _| {
                 if exit_on_close {
@@ -764,6 +835,8 @@ pub fn run(
                     hide_popup(&window_b, &revealer_b, &size_b, &visible_b, &hide_gen_b);
                     (h_b.grow_by)(i32::MIN);
                     list::schedule_teardown(&h_b);
+                    report(false);
+                    arm();
                 }
             });
             backdrop.add_controller(gesture);
@@ -954,6 +1027,8 @@ pub fn run(
             let hide_gen_e = hide_gen.clone();
             let h_e = h.clone();
             let app_e = app.clone();
+            let report = report_vis.clone();
+            let arm = arm_idle.clone();
             let keys = gtk4::EventControllerKey::new();
             keys.connect_key_pressed(move |_, key, _, _| {
                 if key == Key::Escape {
@@ -965,6 +1040,8 @@ pub fn run(
                     hide_popup(&window_e, &revealer_e, &size_e, &visible_e, &hide_gen_e);
                     (h_e.grow_by)(i32::MIN);
                     list::schedule_teardown(&h_e);
+                    report(false);
+                    arm();
                     gtk4::glib::Propagation::Stop
                 } else {
                     gtk4::glib::Propagation::Proceed
@@ -1205,6 +1282,7 @@ pub fn run(
                                     .set_text(&format!("↑ {}", crate::state::format_rate(up_bps)));
                             }
                         }
+                        UiEvent::Toggle { .. } => {}
                     }
                 }
             });
@@ -1219,6 +1297,8 @@ pub fn run(
             let search_open = search.clone();
             let tx_open = cmd_tx.clone();
             let vbox_open = vbox.clone();
+            let report = report_vis.clone();
+            let arm = arm_idle.clone();
             gtk4::glib::MainContext::default().spawn_local(async move {
                 while let Ok(pos) = toggle_rx.recv().await {
                     if visible.get() {
@@ -1226,6 +1306,8 @@ pub fn run(
                         hide_popup(&window, &popup_revealer, &size, &visible, &hide_gen);
                         (h_open.grow_by)(i32::MIN);
                         list::schedule_teardown(&h_open);
+                        report(false);
+                        arm();
                         continue;
                     }
                     *h_open.expanded.borrow_mut() = None;
@@ -1261,6 +1343,8 @@ pub fn run(
                     pending_height.set(final_h);
                     if let Some((x, y)) = pos {
                         place_near(&popup_revealer, x, y, w, final_h);
+                    } else {
+                        place_default(&popup_revealer, w, final_h);
                     }
                     *expanded.borrow_mut() = None;
                     extra_heights.borrow_mut().clear();
@@ -1271,6 +1355,7 @@ pub fn run(
                     popup_revealer.set_reveal_child(false);
                     window.set_visible(true);
                     window.present();
+                    report(true);
                     if popup_revealer.is_mapped() {
                         let target = pending_height.take();
                         if target > 0 {
@@ -1284,6 +1369,7 @@ pub fn run(
             });
         }
 
+        arm_idle();
         {
             let app = app.clone();
             gtk4::glib::MainContext::default().spawn_local(async move {

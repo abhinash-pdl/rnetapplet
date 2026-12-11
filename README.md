@@ -1,18 +1,21 @@
 # rnetapplet
 
 A NetworkManager tray applet for wlroots-based Wayland compositors
-(niri, Hyprland, Sway, river, …) that have no built-in network UI.
+(niri, Hyprland, Sway, river, …) that ship no built-in network UI.
 
-It runs as a small resident tray process plus short-lived popup and
-scanner windows: the tray owns the NetworkManager connection and state,
-while each popup is a separate process that exits when closed, so UI
-memory is fully reclaimed. The popup manages Wi-Fi (connect to networks,
-enter passwords, turn Wi-Fi, airplane mode and the hotspot on or off, and
-even connect via a QR code). There is no separate settings window for network
-connections; everything happens inside the popup.
+The tray process stays resident and owns the NetworkManager connection and
+state. The popup runs in a separate GTK process that the tray starts ahead
+of time and keeps hidden, so the first click opens it instantly instead of
+paying a cold start. Closing the popup only hides it; after a quiet period
+it exits and the operating system reclaims its memory, and the tray warms a
+fresh one the next time it is needed. The QR scanner is a short-lived
+process of its own. Everything network-related happens in the popup: Wi-Fi
+(connecting, passwords, the radio and airplane mode), the hotspot, saved
+VPNs, QR-code connect, and connection details.
 
 ## Features
 
+- Opens instantly: the popup is kept warm in the background, so a click maps an already-built window
 - Nearby networks listed live with signal bands (2.4G/5G/6G), sorted by signal strength
 - Every network row expands to a details card (connect/forget, band,
   saved state), so open and secured networks behave the same
@@ -65,9 +68,11 @@ connections; everything happens inside the popup.
 
 Rust crates (fetched and built automatically by cargo):
 
-`tokio`, `tokio-stream`, `futures`, `async-channel`, `anyhow`, `tracing`,
-`tracing-subscriber`, `zbus`, `rusty-network-manager`, `ksni`, `gtk4`,
-`gtk4-layer-shell`, `glib`, `gio`, `image`, `rqrr`, `nokhwa`.
+`tokio`, `async-channel`, `anyhow`, `libc`, `tikv-jemallocator`,
+`tikv-jemalloc-ctl`, `tracing`, `tracing-subscriber`, `zbus`,
+`rusty-network-manager`, `ksni`, `serde`, `serde_json`, `futures-core`,
+and, for the popup, `gtk4`, `gtk4-layer-shell`, `glib`, `gio`, `image`,
+`rqrr`, `nokhwa`.
 
 System packages:
 
@@ -101,18 +106,20 @@ Download the latest binary tarball from the
 install it:
 
 ```sh
-curl -L -o rnetapplet.tar.gz \
-  https://github.com/abhinash-pdl/rnetapplet/releases/download/v1.0.1/rnetapplet-1.0.1-x86_64-linux.tar.gz
-echo "5f551823810223cb04f2c0e95b168e64a4f98554c9639c23686343f984b79bcd  rnetapplet.tar.gz" | sha256sum -c -
-tar xzf rnetapplet.tar.gz
-cd rnetapplet-1.0.1-x86_64-linux
+curl -LO \
+  https://github.com/abhinash-pdl/rnetapplet/releases/download/v1.1.0/rnetapplet-1.1.0-x86_64-linux.tar.gz
+curl -LO \
+  https://github.com/abhinash-pdl/rnetapplet/releases/download/v1.1.0/rnetapplet-1.1.0-x86_64-linux.tar.gz.sha256
+sha256sum -c rnetapplet-1.1.0-x86_64-linux.tar.gz.sha256
+tar xzf rnetapplet-1.1.0-x86_64-linux.tar.gz
+cd rnetapplet-1.1.0-x86_64-linux
 sudo install -Dm755 rnetapplet /usr/bin/rnetapplet
 sudo install -Dm755 rnetapplet-popup /usr/bin/rnetapplet-popup
 sudo install -Dm644 rnetapplet.desktop /usr/share/applications/rnetapplet.desktop
 sudo install -Dm644 rnetapplet.service /usr/lib/systemd/user/rnetapplet.service
 ```
 
-On 64-bit ARM machines, use the `rnetapplet-1.0.1-aarch64-linux.tar.gz`
+On 64-bit ARM machines, use the `rnetapplet-1.1.0-aarch64-linux.tar.gz`
 asset from the same release instead (same steps, same checksum flow with
 its own `.sha256` file).
 
@@ -192,11 +199,14 @@ systemctl --user status rnetapplet
 journalctl --user -u rnetapplet -f          # follow its logs
 ```
 
-The user manager starts with a minimal environment: variables your desktop
-session exports (`GTK_THEME`, `GDK_BACKEND`, GPU/Mesa overrides, and so on)
-are not carried over, which can make the popup render in a default theme, at
-a different scale, or through a software-GL path. Give the service the same
-environment as your session, per-service, with a drop-in:
+The user manager starts with a minimal environment. The applet works out
+which Wayland session you are actually using on its own (it inspects the
+live compositor sockets and the active VT), so the popup lands on the right
+display even when several sessions are open. Variables it cannot infer,
+though, such as `GTK_THEME`, `GDK_BACKEND`, scale and GPU/Mesa overrides, are
+not carried over, which can make the popup render in a default theme, at a
+different scale, or through a software-GL path. If that happens, give the
+service the same environment as your session with a drop-in:
 
 ```sh
 mkdir -p ~/.config/systemd/user/rnetapplet.service.d
@@ -214,8 +224,8 @@ Set each `Environment=` line to match your own session. The applet itself
 defaults `GDK_BACKEND=wayland,x11` when the variable is unset, so the main
 things to mirror are the theme and any GPU/driver overrides. As an
 alternative to a drop-in, import the session environment into the user
-manager before starting the service (niri:
-`spawn-at-startup "systemctl --user import-environment WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP"`,
+manager before the service starts (niri:
+`spawn-at-startup "systemctl --user import-environment GTK_THEME GDK_BACKEND GDK_SCALE"`,
 Hyprland: the same command in `exec-once`).
 
 ## Usage
@@ -243,7 +253,7 @@ The applet is two processes so the always-on part stays lean:
 | Process | Measured RSS | Notes |
 |---|---|---|
 | `rnetapplet` (tray daemon) | ~14 MB | Links 5 shared libraries; no GTK. Target: stay under 30 MB. |
-| `rnetapplet-popup` (window) | ~100 MB while open, 0 when closed | Mostly the shared GTK stack (~65 MB, shared with every GTK app); ~41 MB proportional set size. Exits on close. |
+| `rnetapplet-popup` (window) | ~100 MB while open | Mostly the shared GTK stack (~65 MB, shared with every GTK app); ~41 MB proportional set size. On close it hides and is reused for instant opens, then exits after the idle timeout (180 s by default) so the memory is reclaimed. |
 
 Measured on Arch Linux (`grep VmRSS /proc/$(pgrep -x rnetapplet)/status`;
 proportional size via `/proc/<pid>/smaps` `Pss` lines). The tray keeps a
@@ -275,16 +285,19 @@ RUST_LOG=rnetapplet=debug cargo run
 
 The code is split into `nm_client` (NetworkManager over D-Bus),
 `secret_agent` (the NetworkManager SecretAgent implementation), `tray`
-(the StatusNotifierItem), `ui` (the GTK4 + wlr-layer-shell popup), and
-`qr` / `qr_scan` (QR decode and camera scanning). The resident process
+(the StatusNotifierItem), `session` (finds the Wayland display the user is
+actually looking at), `ui` (the GTK4 + wlr-layer-shell popup), and `qr` /
+`qr_scan` (QR decode and camera scanning). The resident process
 (`rnetapplet`) owns the NetworkManager connection, the tray icon and the
-background tokio runtime and never loads GTK at all, so idle memory stays
-small. The popup and the QR scanner each run as a short-lived
-`rnetapplet-popup` child process (`--popup-child`, `--scan-qr`) that
-renders models streamed over a pipe and sends commands back the same way;
-when the window closes, the process exits and the OS reclaims all of its
-memory. Building the tray alone needs no GTK: plain `cargo build`;
-`--features popup` pulls the GUI stack for the popup binary.
+background tokio runtime, and never loads GTK, so idle memory stays small.
+The popup and the QR scanner each run in an `rnetapplet-popup` child process
+(`--popup-child`, `--scan-qr`) that renders models streamed over a pipe and
+sends commands back the same way. The tray starts the popup early
+(`--prewarm`) and keeps it hidden; opening it just maps the already-built
+window, and closing it hides it again until the idle timeout exits the
+process. The QR scanner is short-lived. Building the tray alone needs no
+GTK: plain `cargo build`; `--features popup` pulls the GUI stack for the
+popup binary.
 
 MSRV is Rust 1.92 (`rust-version` in `Cargo.toml`); CI pins `--locked`
 dependencies.

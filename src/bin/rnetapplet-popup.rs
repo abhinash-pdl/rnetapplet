@@ -17,6 +17,7 @@ USAGE:
     rnetapplet-popup [FLAGS] [OPTIONS]
 FLAGS:
     --popup-child         Run the network popup window (spawned by the tray process)
+    --prewarm             Build the popup hidden so the first click maps instantly
     --camera-test         Probe the camera + QR decode path and exit
     --scan-qr             Run the QR scanner window and print the result as JSON
     --audit-icons         Check the icon theme for the symbols the popup needs
@@ -95,9 +96,10 @@ fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "rnetapplet=info".into()),
+                .unwrap_or_else(|_| "rnetapplet_popup=info,rnetapplet=info".into()),
         )
         .with_ansi(false)
+        .with_writer(std::io::stderr)
         .init();
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
@@ -121,7 +123,8 @@ fn main() -> anyhow::Result<()> {
     if args.iter().any(|a| a == "--popup-child") {
         let x = take_value(&args, "--popup-x").and_then(|s| s.parse::<i32>().ok());
         let y = take_value(&args, "--popup-y").and_then(|s| s.parse::<i32>().ok());
-        return ui::child::run_popup_child(x.zip(y));
+        let prewarm = args.iter().any(|a| a == "--prewarm");
+        return ui::child::run_popup_child(x.zip(y), prewarm);
     }
     print!("{HELP}");
     Ok(())

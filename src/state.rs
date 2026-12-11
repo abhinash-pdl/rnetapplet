@@ -228,6 +228,7 @@ pub enum BackendCmd {
     DisconnectActive,
     ActivateVpn(String),
     DeactivateVpn(String),
+    PopupVisibility(bool),
     Quit,
 }
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -252,6 +253,10 @@ pub enum UiEvent {
     Speeds {
         up_bps: Option<u64>,
         down_bps: Option<u64>,
+    },
+    Toggle {
+        x: Option<i32>,
+        y: Option<i32>,
     },
 }
 

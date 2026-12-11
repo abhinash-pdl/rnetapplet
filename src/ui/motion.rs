@@ -5,7 +5,7 @@ use std::{
 
 use gtk4::{TickCallbackId, glib::ControlFlow, prelude::*};
 
-pub(crate) const REVEAL_MS: u32 = 220;
+pub(crate) const REVEAL_MS: u32 = 180;
 
 pub(crate) const CLOSE_DELAY_MS: u32 = 40;
 
