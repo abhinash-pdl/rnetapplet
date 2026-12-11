@@ -25,6 +25,9 @@ VPNs, QR-code connect, and connection details.
   internet access, and when NetworkManager is unavailable
 - Inline password entry: the applet acts as its own NetworkManager
   SecretAgent, so a wrong password can be retried without a dialog
+- Enterprise (802.1X) Wi-Fi: connect with an identity and password right in
+  the popup (PEAP/MSCHAPv2); if a saved enterprise network asks for its
+  password again, the popup prompts inline instead of bouncing elsewhere
 - Malformed passwords are rejected before they reach NetworkManager, and
   if a connect attempt fails, the previous network is re-activated
   automatically
@@ -107,19 +110,19 @@ install it:
 
 ```sh
 curl -LO \
-  https://github.com/abhinash-pdl/rnetapplet/releases/download/v1.1.0/rnetapplet-1.1.0-x86_64-linux.tar.gz
+  https://github.com/abhinash-pdl/rnetapplet/releases/download/v1.2.0/rnetapplet-1.2.0-x86_64-linux.tar.gz
 curl -LO \
-  https://github.com/abhinash-pdl/rnetapplet/releases/download/v1.1.0/rnetapplet-1.1.0-x86_64-linux.tar.gz.sha256
-sha256sum -c rnetapplet-1.1.0-x86_64-linux.tar.gz.sha256
-tar xzf rnetapplet-1.1.0-x86_64-linux.tar.gz
-cd rnetapplet-1.1.0-x86_64-linux
+  https://github.com/abhinash-pdl/rnetapplet/releases/download/v1.2.0/rnetapplet-1.2.0-x86_64-linux.tar.gz.sha256
+sha256sum -c rnetapplet-1.2.0-x86_64-linux.tar.gz.sha256
+tar xzf rnetapplet-1.2.0-x86_64-linux.tar.gz
+cd rnetapplet-1.2.0-x86_64-linux
 sudo install -Dm755 rnetapplet /usr/bin/rnetapplet
 sudo install -Dm755 rnetapplet-popup /usr/bin/rnetapplet-popup
 sudo install -Dm644 rnetapplet.desktop /usr/share/applications/rnetapplet.desktop
 sudo install -Dm644 rnetapplet.service /usr/lib/systemd/user/rnetapplet.service
 ```
 
-On 64-bit ARM machines, use the `rnetapplet-1.1.0-aarch64-linux.tar.gz`
+On 64-bit ARM machines, use the `rnetapplet-1.2.0-aarch64-linux.tar.gz`
 asset from the same release instead (same steps, same checksum flow with
 its own `.sha256` file).
 

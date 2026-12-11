@@ -120,7 +120,7 @@ pub(crate) fn ensure_hidden_card(h: &UiHandles) -> (gtk4::Revealer, gtk4::ListBo
     holder.append(&hidden_form_row(h));
     let rev = gtk4::Revealer::new();
     rev.set_transition_type(gtk4::RevealerTransitionType::SlideDown);
-    rev.set_transition_duration(crate::ui::motion::REVEAL_MS);
+    rev.set_transition_duration(crate::ui::motion::reveal_ms());
     rev.set_reveal_child(false);
     rev.set_child(Some(&holder));
     {

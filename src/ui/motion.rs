@@ -7,6 +7,18 @@ use gtk4::{TickCallbackId, glib::ControlFlow, prelude::*};
 
 pub(crate) const REVEAL_MS: u32 = 180;
 
+pub(crate) fn reveal_ms() -> u32 {
+    match gtk4::Settings::default() {
+        Some(settings) if !settings.is_gtk_enable_animations() => 0,
+        _ => REVEAL_MS,
+    }
+}
+
+pub(crate) fn trace_enabled() -> bool {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var_os("RNETAPPLET_TRACE").is_some())
+}
+
 pub(crate) const CLOSE_DELAY_MS: u32 = 40;
 
 pub(crate) const FIT_GAP_MS: i64 = 120;
@@ -60,7 +72,12 @@ impl SizeAnim {
         if from == to {
             return;
         }
-        let span = REVEAL_MS as f64;
+        let span = reveal_ms() as f64;
+        if span <= 0.0 {
+            self.cur.set(to);
+            (self.apply)(to);
+            return;
+        }
         let this = self.clone();
         let id = self.widget.add_tick_callback(move |_, _| {
             let p = ((now_ms() - this.start.get()) as f64 / span).clamp(0.0, 1.0);

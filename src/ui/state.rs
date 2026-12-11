@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use super::list::CachedApRow;
 use super::theme::StrengthSetter;
 use crate::nm_client::aps::Security;
 use crate::state::{BackendCmd, Model, Ssid};
@@ -33,6 +34,9 @@ pub(crate) struct UiHandles {
     pub errors: Rc<RefCell<HashMap<Ssid, String>>>,
     pub focus_ssid: Rc<RefCell<Option<Ssid>>>,
     pub pw_drafts: Rc<RefCell<HashMap<Ssid, String>>>,
+    pub identity_drafts: Rc<RefCell<HashMap<Ssid, String>>>,
+    pub identity_entries: Rc<RefCell<HashMap<Ssid, gtk4::Entry>>>,
+    pub row_cache: Rc<RefCell<HashMap<Ssid, CachedApRow>>>,
     pub connecting: Rc<RefCell<HashMap<Ssid, Instant>>>,
     pub pw_attempt: Rc<RefCell<HashSet<Ssid>>>,
     pub unsaved_attempt: Rc<RefCell<HashSet<Ssid>>>,
@@ -110,11 +114,19 @@ impl UiHandles {
     }
 
     fn pw_widgets(&self) -> Vec<gtk4::Widget> {
-        self.pw_entries
+        let mut out: Vec<gtk4::Widget> = self
+            .pw_entries
             .borrow()
             .values()
             .map(|e| e.clone().upcast())
-            .collect()
+            .collect();
+        out.extend(
+            self.identity_entries
+                .borrow()
+                .values()
+                .map(|e| e.clone().upcast()),
+        );
+        out
     }
 
     pub fn any_entry_focused(&self) -> bool {
@@ -144,16 +156,29 @@ impl UiHandles {
         self.focused_within(&roots)
     }
 
+    pub fn identity_is_focused(&self) -> bool {
+        let roots: Vec<gtk4::Widget> = self
+            .identity_entries
+            .borrow()
+            .values()
+            .map(|e| e.clone().upcast())
+            .collect();
+        self.focused_within(&roots)
+    }
+
     pub fn typing_in_password(&self) -> bool {
         let expanded = self.expanded.borrow();
         let Some(target) = expanded.as_ref() else {
             return false;
         };
-        let Some(entry) = self.pw_entries.borrow().get(target).cloned() else {
-            return false;
-        };
-        let entry: gtk4::Widget = entry.upcast();
-        self.focused_within(std::slice::from_ref(&entry))
+        let mut widgets: Vec<gtk4::Widget> = Vec::new();
+        if let Some(entry) = self.pw_entries.borrow().get(target).cloned() {
+            widgets.push(entry.upcast());
+        }
+        if let Some(entry) = self.identity_entries.borrow().get(target).cloned() {
+            widgets.push(entry.upcast());
+        }
+        !widgets.is_empty() && self.focused_within(&widgets)
     }
 
     pub fn should_grab_password_focus(&self, ssid: &Ssid) -> bool {
@@ -165,6 +190,7 @@ impl UiHandles {
 
     pub fn editing_protected(&self) -> bool {
         self.typing_in_password()
+            || self.identity_is_focused()
             || self.hidden_is_focused()
             || self.hotspot_is_focused()
             || self.pw_hovered.get()
@@ -180,6 +206,7 @@ impl UiHandles {
             || !self.unsaved_attempt.borrow().is_empty()
             || self.hidden_is_focused()
             || self.hotspot_is_focused()
+            || self.identity_is_focused()
             || self.pw_hovered.get();
         let was = self.scan_frozen.swap(frozen, Ordering::Relaxed);
         tracing::debug!(frozen, expanded = ?self.expanded.borrow(), "scan lock sync");
@@ -277,6 +304,9 @@ impl UiHandles {
         live.extend(self.unsaved_attempt.borrow().iter().cloned());
         live.extend(self.pending_secret_paths.borrow().keys().cloned());
         self.pw_drafts.borrow_mut().retain(|k, _| live.contains(k));
+        self.identity_drafts
+            .borrow_mut()
+            .retain(|k, _| live.contains(k));
         self.connecting.borrow_mut().retain(|k, _| live.contains(k));
         self.pending_secret_paths
             .borrow_mut()

@@ -199,6 +199,41 @@ pub fn extract_psk(connection: &HashMap<String, HashMap<String, OwnedValue>>) ->
         })
 }
 
+pub fn extract_eap_password(
+    connection: &HashMap<String, HashMap<String, OwnedValue>>,
+) -> Option<String> {
+    connection
+        .get("802-1x")
+        .and_then(|sec| sec.get("password"))
+        .and_then(|v| match &**v {
+            zbus::zvariant::Value::Str(s) => Some(s.to_string()),
+            _ => None,
+        })
+}
+
+pub fn extract_identity(
+    connection: &HashMap<String, HashMap<String, OwnedValue>>,
+) -> Option<String> {
+    connection
+        .get("802-1x")
+        .and_then(|sec| sec.get("identity"))
+        .and_then(|v| match &**v {
+            zbus::zvariant::Value::Str(s) => Some(s.to_string()),
+            _ => None,
+        })
+}
+
+fn eap_secrets_map(password: &str) -> fdo::Result<HashMap<String, HashMap<String, OwnedValue>>> {
+    let pw = OwnedValue::try_from(zbus::zvariant::Value::new(password))
+        .map_err(|e| fdo::Error::Failed(format!("cannot encode EAP password for NM: {e}")))?;
+    let mut sec = HashMap::new();
+    sec.insert(
+        "802-1x".to_string(),
+        HashMap::from([("password".to_string(), pw)]),
+    );
+    Ok(sec)
+}
+
 fn secrets_map(psk: &str) -> fdo::Result<HashMap<String, HashMap<String, OwnedValue>>> {
     let psk = OwnedValue::try_from(zbus::zvariant::Value::new(psk))
         .map_err(|e| fdo::Error::Failed(format!("cannot encode PSK for NM: {e}")))?;
@@ -233,12 +268,17 @@ impl SecretAgentImpl {
         } else {
             self.store.try_take(&path).await
         };
+        let enterprise = setting_name == "802-1x";
         if let Some(psk) = cached {
             let ssid = extract_ssid(&connection).unwrap_or_default();
             tracing::info!(%ssid, %setting_name, "served stored secret");
-            return secrets_map(&psk);
+            return if enterprise {
+                eap_secrets_map(&psk)
+            } else {
+                secrets_map(&psk)
+            };
         }
-        if setting_name != "802-11-wireless-security" {
+        if setting_name != "802-11-wireless-security" && !enterprise {
             return Err(defer_to_other_agents("not a Wi-Fi security setting"));
         }
         let Some(ssid) = extract_ssid(&connection) else {
@@ -248,20 +288,32 @@ impl SecretAgentImpl {
         if !request_new {
             return Err(defer_to_other_agents("secret not held by this agent"));
         }
-        if self
-            .events
-            .try_send(UiEvent::SecretsNeeded {
+        let event = if enterprise {
+            UiEvent::EnterpriseSecretsNeeded {
                 ssid: ssid.clone().into(),
                 path: path.clone(),
                 request_new,
-            })
-            .is_err()
-        {
+                identity: extract_identity(&connection),
+            }
+        } else {
+            UiEvent::SecretsNeeded {
+                ssid: ssid.clone().into(),
+                path: path.clone(),
+                request_new,
+            }
+        };
+        if self.events.try_send(event).is_err() {
             tracing::warn!(%ssid, "UI channel busy; cancelling secret request");
             return Err(fdo::Error::Failed("UI channel busy".into()));
         }
         match tokio::time::timeout(SECRET_TIMEOUT, self.store.wait(&path)).await {
-            Ok(Some(psk)) => secrets_map(&psk),
+            Ok(Some(psk)) => {
+                if enterprise {
+                    eap_secrets_map(&psk)
+                } else {
+                    secrets_map(&psk)
+                }
+            }
             Ok(None) => Err(fdo::Error::Failed("secret request cancelled".into())),
             Err(_) => {
                 self.store.cancel_path(&path).await;
@@ -283,8 +335,9 @@ impl SecretAgentImpl {
         connection: HashMap<String, HashMap<String, OwnedValue>>,
         connection_path: zbus::zvariant::OwnedObjectPath,
     ) -> fdo::Result<()> {
-        let Some(psk) = extract_psk(&connection) else {
-            tracing::debug!(%connection_path, "SaveSecrets without a psk");
+        let Some(psk) = extract_psk(&connection).or_else(|| extract_eap_password(&connection))
+        else {
+            tracing::debug!(%connection_path, "SaveSecrets without a secret");
             return Ok(());
         };
         self.store.provide(&connection_path.to_string(), psk).await;
@@ -370,6 +423,32 @@ mod tests {
         let m = secrets_map("hunter2").expect("test map");
         assert!(m.contains_key("802-11-wireless-security"));
         assert!(m["802-11-wireless-security"].contains_key("psk"));
+    }
+
+    fn eap_map(identity: &str, password: &str) -> HashMap<String, HashMap<String, OwnedValue>> {
+        let id = OwnedValue::try_from(zbus::zvariant::Value::new(identity.to_string())).unwrap();
+        let pw = OwnedValue::try_from(zbus::zvariant::Value::new(password.to_string())).unwrap();
+        HashMap::from([(
+            "802-1x".to_string(),
+            HashMap::from([("identity".to_string(), id), ("password".to_string(), pw)]),
+        )])
+    }
+
+    #[test]
+    fn extracts_eap_password_and_identity() {
+        let m = eap_map("alice@corp.example", "s3cret!");
+        assert_eq!(extract_eap_password(&m).as_deref(), Some("s3cret!"));
+        assert_eq!(extract_identity(&m).as_deref(), Some("alice@corp.example"));
+        assert_eq!(extract_eap_password(&psk_map("hunter2")), None);
+        assert_eq!(extract_identity(&HashMap::new()), None);
+    }
+
+    #[test]
+    fn eap_secrets_map_shape() {
+        let m = eap_secrets_map("s3cret!").expect("test map");
+        assert!(m.contains_key("802-1x"));
+        assert!(m["802-1x"].contains_key("password"));
+        assert!(!m["802-1x"].contains_key("psk"));
     }
     #[tokio::test]
     async fn clear_served_drops_consumption_proof() {

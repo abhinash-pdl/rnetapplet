@@ -544,7 +544,7 @@ pub fn run(
 
         let popup_revealer = gtk4::Revealer::new();
         popup_revealer.set_transition_type(gtk4::RevealerTransitionType::Crossfade);
-        popup_revealer.set_transition_duration(motion::REVEAL_MS);
+        popup_revealer.set_transition_duration(motion::reveal_ms());
         popup_revealer.set_reveal_child(false);
         popup_revealer.set_child(Some(&vbox));
         popup_revealer.set_halign(gtk4::Align::End);
@@ -724,6 +724,9 @@ pub fn run(
             errors: errors.clone(),
             focus_ssid: focus_ssid.clone(),
             pw_drafts: pw_drafts.clone(),
+            identity_drafts: Rc::new(RefCell::new(HashMap::new())),
+            identity_entries: Rc::new(RefCell::new(HashMap::new())),
+            row_cache: Rc::new(RefCell::new(HashMap::new())),
             connecting: connecting.clone(),
             pw_attempt: pw_attempt.clone(),
             unsaved_attempt: unsaved_attempt.clone(),
@@ -986,9 +989,41 @@ pub fn run(
 
         {
             let h = h.clone();
+            let search_gen = Rc::new(Cell::new(0u64));
             search.connect_search_changed(move |entry| {
-                *h.query.borrow_mut() = entry.text().to_string();
-                list::request_rebuild_coalesced(&h);
+                let text = entry.text().to_string();
+                if *h.query.borrow() == text {
+                    return;
+                }
+                *h.query.borrow_mut() = text;
+                let stamp = search_gen.get() + 1;
+                search_gen.set(stamp);
+                let h2 = h.clone();
+                let gen_cell = search_gen.clone();
+                gtk4::glib::timeout_add_local_once(
+                    std::time::Duration::from_millis(120),
+                    move || {
+                        if gen_cell.get() == stamp {
+                            list::request_rebuild_coalesced(&h2);
+                        }
+                    },
+                );
+            });
+        }
+
+        {
+            let h = h.clone();
+            search.connect_activate(move |_| {
+                let m = h.model.borrow().clone();
+                let q = h.query.borrow().clone();
+                let v = list::visible(&m, &q);
+                let first = v
+                    .connected
+                    .map(|ap| ap.ssid.clone())
+                    .or_else(|| v.available.first().map(|ap| ap.ssid.clone()));
+                if let Some(ssid) = first {
+                    row::set_expanded(&h, Some(&ssid));
+                }
             });
         }
 
@@ -1029,9 +1064,19 @@ pub fn run(
             let app_e = app.clone();
             let report = report_vis.clone();
             let arm = arm_idle.clone();
+            let search_e = search.clone();
             let keys = gtk4::EventControllerKey::new();
-            keys.connect_key_pressed(move |_, key, _, _| {
+            keys.connect_key_pressed(move |_, key, _, state| {
+                let ctrl = state.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
                 if key == Key::Escape {
+                    if h_e.search_is_focused() && !search_e.text().is_empty() {
+                        search_e.set_text("");
+                        return gtk4::glib::Propagation::Stop;
+                    }
+                    if h_e.expanded.borrow().is_some() {
+                        row::set_expanded(&h_e, None);
+                        return gtk4::glib::Propagation::Stop;
+                    }
                     if exit_on_close {
                         app_e.quit();
                         return gtk4::glib::Propagation::Stop;
@@ -1042,6 +1087,10 @@ pub fn run(
                     list::schedule_teardown(&h_e);
                     report(false);
                     arm();
+                    gtk4::glib::Propagation::Stop
+                } else if (key == Key::slash && !h_e.any_entry_focused()) || (ctrl && key == Key::f)
+                {
+                    search_e.grab_focus();
                     gtk4::glib::Propagation::Stop
                 } else {
                     gtk4::glib::Propagation::Proceed
@@ -1155,6 +1204,7 @@ pub fn run(
                                 h.pw_attempt.borrow_mut().remove(active);
                                 h.unsaved_attempt.borrow_mut().remove(active);
                                 h.pw_drafts.borrow_mut().remove(active);
+                                h.identity_drafts.borrow_mut().remove(active);
                             }
 
                             let was_active = UiHandles::hotspot_active(&h.model.borrow());
@@ -1233,6 +1283,45 @@ pub fn run(
                                 row::set_expanded(&h, Some(&ssid));
                             }
                         }
+                        UiEvent::EnterpriseSecretsNeeded {
+                            ssid,
+                            path,
+                            request_new,
+                            identity,
+                        } => {
+                            h.connecting.borrow_mut().remove(&ssid);
+                            row::set_row_connecting(&h, &ssid, false);
+                            if let Some(id) = identity
+                                && !id.trim().is_empty()
+                            {
+                                h.identity_drafts.borrow_mut().insert(ssid.clone(), id);
+                            }
+                            if request_new {
+                                if h.unsaved_attempt.borrow_mut().remove(&ssid) {
+                                    h.pending_secret_paths.borrow_mut().remove(&ssid);
+                                    let _ = h.cmd_tx.try_send(BackendCmd::Forget(ssid.clone()));
+                                } else {
+                                    h.pending_secret_paths
+                                        .borrow_mut()
+                                        .insert(ssid.clone(), path);
+                                    let _ =
+                                        h.cmd_tx.try_send(BackendCmd::CancelAttempt(ssid.clone()));
+                                }
+                                if let Some(entry) = h.pw_entries.borrow().get(&ssid).cloned() {
+                                    let typed = entry.text().to_string();
+                                    h.pw_drafts.borrow_mut().insert(ssid.clone(), typed);
+                                }
+                                row::flash_error(&h, &ssid, crate::state::MSG_WRONG_ENTERPRISE);
+                                row::set_expanded(&h, Some(&ssid));
+                            } else {
+                                h.errors.borrow_mut().remove(&ssid);
+                                row::show_error_label(&h, &ssid, None);
+                                h.pending_secret_paths
+                                    .borrow_mut()
+                                    .insert(ssid.clone(), path);
+                                row::set_expanded(&h, Some(&ssid));
+                            }
+                        }
                         UiEvent::SsidError { ssid, message } => {
                             h.connecting.borrow_mut().remove(&ssid);
                             h.pw_attempt.borrow_mut().remove(&ssid);
@@ -1301,6 +1390,7 @@ pub fn run(
             let arm = arm_idle.clone();
             gtk4::glib::MainContext::default().spawn_local(async move {
                 while let Ok(pos) = toggle_rx.recv().await {
+                    let t_toggle = std::time::Instant::now();
                     if visible.get() {
                         flag.store(false, Ordering::Relaxed);
                         hide_popup(&window, &popup_revealer, &size, &visible, &hide_gen);
@@ -1355,6 +1445,9 @@ pub fn run(
                     popup_revealer.set_reveal_child(false);
                     window.set_visible(true);
                     window.present();
+                    if motion::trace_enabled() {
+                        tracing::info!(us = t_toggle.elapsed().as_micros(), "trace popup present");
+                    }
                     report(true);
                     if popup_revealer.is_mapped() {
                         let target = pending_height.take();

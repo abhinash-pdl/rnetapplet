@@ -188,6 +188,8 @@ pub fn channel() -> (ModelTx, ModelRx) {
 }
 pub const MSG_FAILED: &str = "Couldn't connect";
 pub const MSG_WRONG_PASSWORD: &str = "Incorrect password";
+#[allow(dead_code)]
+pub const MSG_WRONG_ENTERPRISE: &str = "Incorrect identity or password";
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum BackendCmd {
     Rescan,
@@ -199,10 +201,21 @@ pub enum BackendCmd {
         ssid: Ssid,
         psk: Secret,
     },
+    ConnectEnterprise {
+        ssid: Ssid,
+        identity: String,
+        password: Secret,
+    },
     ProvideSecret {
         ssid: Ssid,
         path: String,
         psk: Secret,
+    },
+    ProvideEnterpriseSecret {
+        ssid: Ssid,
+        path: String,
+        identity: String,
+        password: Secret,
     },
 
     RetrySaved {
@@ -249,6 +262,12 @@ pub enum UiEvent {
         ssid: Ssid,
         path: String,
         request_new: bool,
+    },
+    EnterpriseSecretsNeeded {
+        ssid: Ssid,
+        path: String,
+        request_new: bool,
+        identity: Option<String>,
     },
     Speeds {
         up_bps: Option<u64>,
@@ -356,6 +375,33 @@ mod tests {
             ..Model::empty()
         };
         assert_eq!(m.active_strength(), Some(21));
+    }
+    #[test]
+    fn model_json_round_trips_enterprise_ap() {
+        let m = Model {
+            aps: Arc::from(vec![
+                Ap {
+                    security: Security::Enterprise,
+                    bands: Bands::B5G,
+                    freq_mhz: Some(5180),
+                    ..ap("CorpNet", 85)
+                },
+                ap("HomeNet", 92),
+            ]),
+            active_ssid: Some("HomeNet".into()),
+            active_ipv4: Some("192.168.1.5".into()),
+            ..Model::empty()
+        };
+        let ev = UiEvent::Model(Arc::new(m));
+        let line = serde_json::to_string(&ev).unwrap();
+        let back: UiEvent = serde_json::from_str(&line).unwrap();
+        match back {
+            UiEvent::Model(m2) => {
+                assert_eq!(m2.aps.len(), 2);
+                assert!(m2.aps.iter().any(|a| a.security.is_enterprise()));
+            }
+            _ => panic!("expected model event"),
+        }
     }
     #[test]
     fn rate_formatting() {

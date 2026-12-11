@@ -941,6 +941,10 @@ async fn backend_main(
         Secure(state::Secret),
         RetrySaved(state::Secret),
         Hidden(state::Secret),
+        Enterprise {
+            identity: String,
+            password: state::Secret,
+        },
     }
     async fn guarded_connect(ctx: ConnectCtx, ssid: state::Ssid, kind: ConnectKind) {
         let mine = ctx.connect_epoch.fetch_add(1, Ordering::Relaxed) + 1;
@@ -988,6 +992,14 @@ async fn backend_main(
                 tokio::time::timeout(
                     CONNECT_TIMEOUT,
                     ctx.client.connect_hidden(ssid.as_str(), psk, &ctx.secrets),
+                )
+                .await
+            }
+            ConnectKind::Enterprise { identity, password } => {
+                tokio::time::timeout(
+                    CONNECT_TIMEOUT,
+                    ctx.client
+                        .connect_enterprise(ssid.as_str(), &identity, password, &ctx.secrets),
                 )
                 .await
             }
@@ -1160,6 +1172,22 @@ async fn backend_main(
                                                                     state::BackendCmd::ConnectSecure { ssid, psk } => {
                                                                         info!(ssid = %ssid.as_str(), "connect requested (inline password)");
                                                                         tokio::spawn(guarded_connect(ctx.clone(), ssid, ConnectKind::Secure(psk)));
+                                                                    }
+                                                                    state::BackendCmd::ConnectEnterprise { ssid, identity, password } => {
+                                                                        info!(ssid = %ssid.as_str(), "connect requested (enterprise)");
+                                                                        tokio::spawn(guarded_connect(ctx.clone(), ssid, ConnectKind::Enterprise { identity, password }));
+                                                                    }
+                                                                    state::BackendCmd::ProvideEnterpriseSecret { ssid, path, identity, password } => {
+                                                                        info!(%ssid, %path, "enterprise secret provided");
+                                                                        if let Err(e) = nm_client::connect::validate_eap_password(password.as_str()) {
+                                                                            tracing::warn!("rejected invalid enterprise password for {path}: {e:#}");
+                                                                        } else if secrets.provide(&path, password.as_str().to_string()).await {
+                                                                            tracing::info!(%ssid, "live enterprise secret request answered");
+                                                                        } else {
+                                                                            tracing::info!(%ssid, "no pending enterprise request; activating profile");
+                                                                            tokio::spawn(guarded_connect(ctx.clone(), ssid, ConnectKind::Enterprise { identity, password }));
+                                                                        }
+                                                                        settle!();
                                                                     }
                                                                     state::BackendCmd::DisconnectActive => {
                                                                         info!("disconnect requested");

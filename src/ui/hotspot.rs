@@ -286,7 +286,7 @@ pub(crate) fn ensure_hotspot_card(h: &UiHandles) -> (gtk4::Revealer, gtk4::ListB
     }
     let rev = gtk4::Revealer::new();
     rev.set_transition_type(gtk4::RevealerTransitionType::SlideDown);
-    rev.set_transition_duration(crate::ui::motion::REVEAL_MS);
+    rev.set_transition_duration(crate::ui::motion::reveal_ms());
     rev.set_reveal_child(false);
     rev.set_child(Some(&build()));
     {

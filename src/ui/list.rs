@@ -6,9 +6,56 @@ use gtk4::prelude::*;
 use super::hidden::ensure_hidden_card;
 use super::hotspot::{ensure_hotspot_card, hotspot_shown};
 use super::row::{ActiveInfo, ap_row, expander, section_label, wired_row};
-use super::state::{UiHandles, structural_change};
+use super::state::{ActionBtn, UiHandles, structural_change};
+use super::theme::StrengthSetter;
 use super::vpn::vpn_row;
+use crate::nm_client::aps::{Bands, Security};
 use crate::state::{Ap, Model, Ssid};
+
+pub(crate) type ApRowCacheKey = (
+    Security,
+    bool,
+    i32,
+    Bands,
+    Option<u32>,
+    bool,
+    Option<String>,
+    bool,
+);
+
+pub(crate) fn ap_row_cache_key(
+    ap: &Ap,
+    expanded: bool,
+    err: Option<&str>,
+    connecting: bool,
+) -> ApRowCacheKey {
+    (
+        ap.security,
+        ap.saved,
+        ap.priority,
+        ap.bands,
+        ap.freq_mhz,
+        expanded,
+        err.map(str::to_string),
+        connecting,
+    )
+}
+
+#[derive(Clone)]
+pub(crate) struct CachedApRow {
+    pub key: ApRowCacheKey,
+    pub row: gtk4::ListBoxRow,
+    pub revealer: gtk4::Revealer,
+    pub chevron: Option<gtk4::Image>,
+    pub ssid_label: gtk4::Label,
+    pub pw_entry: Option<gtk4::PasswordEntry>,
+    pub identity_entry: Option<gtk4::Entry>,
+    pub action_btn: Option<ActionBtn>,
+    pub card_actions: gtk4::Box,
+    pub status: gtk4::Box,
+    pub error_label: Option<gtk4::Label>,
+    pub strength_setter: StrengthSetter,
+}
 
 pub(crate) fn merge_ap_sets(
     current: &[Ap],
@@ -162,6 +209,8 @@ fn ingest(h: &UiHandles, m: Arc<Model>) {
         h.connecting.borrow_mut().remove(active);
         h.pw_attempt.borrow_mut().remove(active);
         h.unsaved_attempt.borrow_mut().remove(active);
+        h.pw_drafts.borrow_mut().remove(active);
+        h.identity_drafts.borrow_mut().remove(active);
     }
     for ap in m.aps.iter() {
         h.last_strengths
@@ -291,12 +340,14 @@ pub(crate) fn reset_rows(h: &UiHandles) {
     h.error_labels.borrow_mut().clear();
     h.ssid_labels.borrow_mut().clear();
     h.pw_entries.borrow_mut().clear();
+    h.identity_entries.borrow_mut().clear();
     h.hotspot_entries.borrow_mut().clear();
     h.strength_setters.borrow_mut().clear();
     *h.speed_labels.borrow_mut() = None;
 }
 
 pub(crate) fn teardown(h: &UiHandles) {
+    h.row_cache.borrow_mut().clear();
     reset_rows(h);
     while let Some(child) = h.list.first_child() {
         h.list.remove(&child);
@@ -524,10 +575,105 @@ pub(crate) fn refresh_list(h: &UiHandles) {
         for ap in &v.available {
             let is_exp = exp.as_deref() == Some(ap.ssid.as_str());
             let err = errs.get(&ap.ssid).cloned();
-            let row = ap_row(ap, false, ActiveInfo::none(), is_exp, err, h, se.clone());
-            h.rows.borrow_mut().insert(ap.ssid.clone(), row.clone());
-            h.list.append(&row);
+            let connecting = h.connecting.borrow().contains_key(&ap.ssid);
+            let key = ap_row_cache_key(ap, is_exp, err.as_deref(), connecting);
+            let cached = h
+                .row_cache
+                .borrow()
+                .get(&ap.ssid)
+                .filter(|c| c.key == key)
+                .cloned();
+            if let Some(c) = cached {
+                h.rows.borrow_mut().insert(ap.ssid.clone(), c.row.clone());
+                h.revealers
+                    .borrow_mut()
+                    .insert(ap.ssid.clone(), c.revealer.clone());
+                if let Some(img) = &c.chevron {
+                    h.chevrons.borrow_mut().insert(ap.ssid.clone(), img.clone());
+                }
+                h.ssid_labels
+                    .borrow_mut()
+                    .insert(ap.ssid.clone(), c.ssid_label.clone());
+                if let Some(entry) = &c.pw_entry {
+                    h.pw_entries
+                        .borrow_mut()
+                        .insert(ap.ssid.clone(), entry.clone());
+                }
+                if let Some(entry) = &c.identity_entry {
+                    h.identity_entries
+                        .borrow_mut()
+                        .insert(ap.ssid.clone(), entry.clone());
+                }
+                if let Some(btn) = &c.action_btn {
+                    h.action_btns
+                        .borrow_mut()
+                        .insert(ap.ssid.clone(), btn.clone());
+                }
+                h.card_actions
+                    .borrow_mut()
+                    .insert(ap.ssid.clone(), c.card_actions.clone());
+                h.status
+                    .borrow_mut()
+                    .insert(ap.ssid.clone(), c.status.clone());
+                if let Some(label) = &c.error_label {
+                    h.error_labels
+                        .borrow_mut()
+                        .insert(ap.ssid.clone(), label.clone());
+                }
+                h.strength_setters
+                    .borrow_mut()
+                    .insert(ap.ssid.clone(), c.strength_setter.clone());
+                h.list.append(&c.row);
+            } else {
+                let row = ap_row(ap, false, ActiveInfo::none(), is_exp, err, h, se.clone());
+                h.rows.borrow_mut().insert(ap.ssid.clone(), row.clone());
+                let entry = CachedApRow {
+                    key,
+                    row: row.clone(),
+                    revealer: h
+                        .revealers
+                        .borrow()
+                        .get(&ap.ssid)
+                        .cloned()
+                        .unwrap_or_else(gtk4::Revealer::new),
+                    chevron: h.chevrons.borrow().get(&ap.ssid).cloned(),
+                    ssid_label: h
+                        .ssid_labels
+                        .borrow()
+                        .get(&ap.ssid)
+                        .cloned()
+                        .unwrap_or_else(|| gtk4::Label::new(None)),
+                    pw_entry: h.pw_entries.borrow().get(&ap.ssid).cloned(),
+                    identity_entry: h.identity_entries.borrow().get(&ap.ssid).cloned(),
+                    action_btn: h.action_btns.borrow().get(&ap.ssid).cloned(),
+                    card_actions: h
+                        .card_actions
+                        .borrow()
+                        .get(&ap.ssid)
+                        .cloned()
+                        .unwrap_or_else(|| gtk4::Box::new(gtk4::Orientation::Horizontal, 0)),
+                    status: h
+                        .status
+                        .borrow()
+                        .get(&ap.ssid)
+                        .cloned()
+                        .unwrap_or_else(|| gtk4::Box::new(gtk4::Orientation::Horizontal, 0)),
+                    error_label: h.error_labels.borrow().get(&ap.ssid).cloned(),
+                    strength_setter: h
+                        .strength_setters
+                        .borrow()
+                        .get(&ap.ssid)
+                        .cloned()
+                        .unwrap_or_else(|| std::rc::Rc::new(|_| {})),
+                };
+                h.row_cache.borrow_mut().insert(ap.ssid.clone(), entry);
+                h.list.append(&row);
+            }
         }
+        let live: HashSet<&str> = m.aps.iter().map(|a| a.ssid.as_str()).collect();
+        h.row_cache
+            .borrow_mut()
+            .retain(|ssid, _| live.contains(ssid.as_str()));
     }
 
     let adj2 = adj.clone();
@@ -568,6 +714,13 @@ pub(crate) fn refresh_list(h: &UiHandles) {
         child = c.next_sibling();
     }
     tracing::debug!(rows, active = ?h.model.borrow().active_ssid, "list rebuilt");
+    if crate::ui::motion::trace_enabled() {
+        tracing::info!(
+            rows,
+            cached = h.row_cache.borrow().len(),
+            "trace list rebuilt"
+        );
+    }
     if h.visible.get() {
         if let Some(k) = exp {
             let child = h.revealers.borrow().get(&k).and_then(|r| r.child());
@@ -628,6 +781,45 @@ mod tests {
             known: false,
             priority: 0,
         }
+    }
+
+    #[test]
+    fn cache_key_ignores_strength_only_changes() {
+        let a = ap("Home", 40);
+        let b = ap("Home", 90);
+        assert_eq!(
+            ap_row_cache_key(&a, false, None, false),
+            ap_row_cache_key(&b, false, None, false)
+        );
+    }
+
+    #[test]
+    fn cache_key_changes_with_layout_relevant_fields() {
+        let a = ap("Home", 40);
+        let mut banded = a.clone();
+        banded.bands = Bands::B5G;
+        let mut secured = a.clone();
+        secured.security = Security::Enterprise;
+        assert_ne!(
+            ap_row_cache_key(&a, false, None, false),
+            ap_row_cache_key(&banded, false, None, false)
+        );
+        assert_ne!(
+            ap_row_cache_key(&a, false, None, false),
+            ap_row_cache_key(&secured, false, None, false)
+        );
+        assert_ne!(
+            ap_row_cache_key(&a, false, None, false),
+            ap_row_cache_key(&a, true, None, false)
+        );
+        assert_ne!(
+            ap_row_cache_key(&a, false, None, false),
+            ap_row_cache_key(&a, false, Some("bad"), false)
+        );
+        assert_ne!(
+            ap_row_cache_key(&a, false, None, false),
+            ap_row_cache_key(&a, false, None, true)
+        );
     }
 
     #[test]

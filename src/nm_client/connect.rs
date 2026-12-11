@@ -38,6 +38,65 @@ pub fn secure_profile<'a>(
     outer.insert("802-11-wireless-security", sec);
     outer
 }
+pub fn enterprise_profile<'a>(
+    ssid: &'a str,
+    identity: &'a str,
+    password: &'a str,
+) -> HashMap<&'a str, HashMap<&'a str, Value<'a>>> {
+    let mut outer = open_profile(ssid);
+    let mut sec = HashMap::new();
+    sec.insert("key-mgmt", Value::new("wpa-eap"));
+    outer.insert("802-11-wireless-security", sec);
+    let mut eap = HashMap::new();
+    eap.insert("eap", Value::new(vec!["peap"]));
+    eap.insert("phase2-auth", Value::new("mschapv2"));
+    eap.insert("identity", Value::new(identity));
+    eap.insert("password", Value::new(password));
+    outer.insert("802-1x", eap);
+    outer
+}
+
+pub fn validate_eap_password(password: &str) -> Result<()> {
+    if password.is_empty() {
+        anyhow::bail!("password is required");
+    }
+    if password.len() > 255 {
+        anyhow::bail!("password is too long");
+    }
+    if password.chars().any(|c| c.is_control()) {
+        anyhow::bail!("password cannot contain control characters");
+    }
+    Ok(())
+}
+
+pub fn validate_identity(identity: &str) -> Result<()> {
+    let identity = identity.trim();
+    if identity.is_empty() {
+        anyhow::bail!("identity is required");
+    }
+    if identity.len() > 255 || identity.chars().any(|c| c.is_control()) {
+        anyhow::bail!("identity is invalid");
+    }
+    Ok(())
+}
+
+pub fn apply_eap_settings(
+    map: &mut HashMap<String, HashMap<String, zbus::zvariant::OwnedValue>>,
+    identity: &str,
+) {
+    let encode =
+        |v: Value<'_>| zbus::zvariant::OwnedValue::try_from(v).expect("profile value encodes");
+    let sec = map
+        .entry("802-11-wireless-security".to_string())
+        .or_default();
+    sec.insert("key-mgmt".to_string(), encode(Value::new("wpa-eap")));
+    sec.remove("psk");
+    let eap = map.entry("802-1x".to_string()).or_default();
+    eap.insert("eap".to_string(), encode(Value::new(vec!["peap"])));
+    eap.insert("phase2-auth".to_string(), encode(Value::new("mschapv2")));
+    eap.insert("identity".to_string(), encode(Value::new(identity)));
+}
+
 pub fn hidden_profile<'a>(
     ssid: &'a str,
     psk: &'a str,
@@ -344,6 +403,79 @@ impl NmClient {
             }
         }
     }
+    pub async fn update_eap_profile(
+        &self,
+        profile: &OwnedObjectPath,
+        identity: &str,
+    ) -> Result<()> {
+        validate_identity(identity)?;
+        let Some(proxy) = uncached_proxy!(
+            rusty_network_manager::SettingsConnectionProxy,
+            self.system_conn(),
+            profile.clone()
+        ) else {
+            anyhow::bail!("could not open the saved profile");
+        };
+        let mut map = super::get_settings(self.system_conn(), profile)
+            .await
+            .context("could not read the saved profile")?;
+        if !map.contains_key("connection") {
+            anyhow::bail!("saved profile has no connection group; refusing to rewrite it");
+        }
+        apply_eap_settings(&mut map, identity.trim());
+        let mut full: HashMap<&str, HashMap<&str, Value>> = HashMap::new();
+        for (group, values) in &map {
+            let mut row: HashMap<&str, Value> = HashMap::new();
+            for (key, value) in values {
+                row.insert(
+                    key.as_str(),
+                    Value::try_from(value).context("could not re-encode the saved profile")?,
+                );
+            }
+            full.insert(group.as_str(), row);
+        }
+        proxy.update(full).await?;
+        self.drop_profile_cache().await;
+        tracing::info!(%profile, "saved profile set to PEAP/MSCHAPv2");
+        Ok(())
+    }
+
+    pub async fn connect_enterprise(
+        &self,
+        ssid: &str,
+        identity: &str,
+        password: Secret,
+        secrets: &SecretStore,
+    ) -> Result<ConnectOutcome> {
+        validate_eap_password(password.as_str())?;
+        let wifi = self
+            .wifi_device_path()
+            .await?
+            .context("no Wi-Fi device found")?;
+        if let Some(profile) = super::saved_profile_path(self.system_conn(), ssid).await? {
+            if !identity.trim().is_empty() {
+                self.update_eap_profile(&profile, identity).await?;
+            }
+            secrets.clear_served(&profile.to_string()).await;
+            secrets
+                .provide(&profile.to_string(), password.as_str().to_string())
+                .await;
+            let ap = self.ap_path_for_ssid(&wifi, ssid).await?;
+            let active = self.activate_profile(&wifi, &profile, &ap).await?;
+            return Ok(ConnectOutcome {
+                active,
+                created: None,
+                commit: None,
+                persist_on_success: false,
+            });
+        }
+        validate_identity(identity)?;
+        let ap = self.ap_path_for_ssid(&wifi, ssid).await?;
+        let profile = enterprise_profile(ssid, identity.trim(), password.as_str());
+        self.activate_new_profile(ssid, profile, &ap, Some(password.as_str()), secrets)
+            .await
+    }
+
     pub async fn update_psk(&self, profile: &OwnedObjectPath, psk: &str) -> Result<()> {
         let Some(proxy) = uncached_proxy!(
             rusty_network_manager::SettingsConnectionProxy,
@@ -931,6 +1063,54 @@ mod tests {
         assert!(
             matches!(&sec["802-11-wireless-security"]["psk"], Value::Str(s) if s.as_str() == "pw123456")
         );
+    }
+    #[test]
+    fn enterprise_profile_shape() {
+        let p = enterprise_profile("CorpNet", "alice@corp.example", "s3cret!");
+        assert!(p.contains_key("802-11-wireless-security"));
+        assert!(p.contains_key("802-1x"));
+        let sec = &p["802-11-wireless-security"];
+        assert!(matches!(&sec["key-mgmt"], Value::Str(s) if s.as_str() == "wpa-eap"));
+        assert!(!sec.contains_key("psk"));
+        let eap = &p["802-1x"];
+        assert!(matches!(&eap["phase2-auth"], Value::Str(s) if s.as_str() == "mschapv2"));
+        assert!(matches!(&eap["identity"], Value::Str(s) if s.as_str() == "alice@corp.example"));
+        assert!(matches!(&eap["password"], Value::Str(s) if s.as_str() == "s3cret!"));
+        assert!(matches!(&eap["eap"], Value::Array(_)));
+    }
+    #[test]
+    fn enterprise_validation_rules() {
+        assert!(validate_identity("alice").is_ok());
+        assert!(validate_identity(" ").is_err());
+        assert!(validate_identity("").is_err());
+        assert!(validate_eap_password("x").is_ok());
+        assert!(validate_eap_password("").is_err());
+        assert!(validate_eap_password("a b c").is_ok());
+        assert!(validate_eap_password("bad\npw").is_err());
+    }
+    #[test]
+    fn apply_eap_settings_converts_a_psk_profile() {
+        use zbus::zvariant::OwnedValue;
+        let enc = |v: Value<'_>| OwnedValue::try_from(v).unwrap();
+        let mut map: HashMap<String, HashMap<String, OwnedValue>> = HashMap::new();
+        map.insert(
+            "connection".to_string(),
+            HashMap::from([("id".to_string(), enc(Value::new("Home")))]),
+        );
+        map.insert(
+            "802-11-wireless-security".to_string(),
+            HashMap::from([
+                ("key-mgmt".to_string(), enc(Value::new("wpa-psk"))),
+                ("psk".to_string(), enc(Value::new("hunter2"))),
+            ]),
+        );
+        apply_eap_settings(&mut map, "alice");
+        let sec = &map["802-11-wireless-security"];
+        assert!(!sec.contains_key("psk"));
+        let eap = &map["802-1x"];
+        assert!(eap.contains_key("identity"));
+        assert!(eap.contains_key("phase2-auth"));
+        assert!(map.contains_key("connection"));
     }
     #[test]
     fn psk_validation_rules() {
