@@ -13,7 +13,10 @@ process of its own. Everything network-related happens in the popup: Wi-Fi
 (connecting, passwords, the radio and airplane mode), the hotspot, saved
 VPNs, QR-code connect, and connection details.
 
-![rnetapplet popup showing the connected network details](docs/popup.png)
+<p>
+  <img src="docs/popup-dark.png" width="49%" alt="rnetapplet in a dark theme, password field expanded">
+  <img src="docs/popup-light.png" width="49%" alt="rnetapplet in a light theme">
+</p>
 
 ## Features
 
