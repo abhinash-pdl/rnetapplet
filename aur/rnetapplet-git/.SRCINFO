@@ -1,6 +1,6 @@
 pkgbase = rnetapplet-git
 	pkgdesc = Native Rust NetworkManager tray applet for wlroots Wayland compositors (git snapshot)
-	pkgver = 1.2.3.r5.gb1cb496
+	pkgver = 1.2.3
 	pkgrel = 1
 	url = https://github.com/abhinash-pdl/rnetapplet
 	arch = x86_64

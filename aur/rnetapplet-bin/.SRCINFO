@@ -24,8 +24,8 @@ pkgbase = rnetapplet-bin
 	source = rnetapplet.1
 	sha256sums = 74bfe153688d393b31dbeaaef903e34cd7b64069a5677be469d8527f4c2884c5
 	source_x86_64 = rnetapplet-bin-1.2.3-x86_64-linux.tar.gz::https://github.com/abhinash-pdl/rnetapplet/releases/download/v1.2.3/rnetapplet-1.2.3-x86_64-linux.tar.gz
-	sha256sums_x86_64 = e83c5322e451ccdfe7336ecf2767a1b01f2b78f12c5a9120f78b81f53149f3c3
+	sha256sums_x86_64 = 19d16e29f8bacf9262b2c8a33a821f8cf340c9088cc8b17769600693ebf0f14b
 	source_aarch64 = rnetapplet-bin-1.2.3-aarch64-linux.tar.gz::https://github.com/abhinash-pdl/rnetapplet/releases/download/v1.2.3/rnetapplet-1.2.3-aarch64-linux.tar.gz
-	sha256sums_aarch64 = 0bb7ba7231d2c45b646c795946c032ea91348372e9fa3044d4a236f4267403c3
+	sha256sums_aarch64 = 5c63b8951004d442fc45d858cb55f12400eccead1123e231925d12f64f8e8b67
 
 pkgname = rnetapplet-bin

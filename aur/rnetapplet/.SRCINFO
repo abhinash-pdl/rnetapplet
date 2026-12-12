@@ -26,6 +26,6 @@ pkgbase = rnetapplet
 	source = rnetapplet.1
 	source = rnetapplet-1.2.3.tar.gz::https://github.com/abhinash-pdl/rnetapplet/archive/refs/tags/v1.2.3.tar.gz
 	sha256sums = 74bfe153688d393b31dbeaaef903e34cd7b64069a5677be469d8527f4c2884c5
-	sha256sums = bc7024509189fe72f22d1e2b752ad9b3fcd161cfac6607433a899fda9bc13b5a
+	sha256sums = 865ebca81700210ac86be0745c99ec9b994007f9b0571343ad47147461e1b5d4
 
 pkgname = rnetapplet
