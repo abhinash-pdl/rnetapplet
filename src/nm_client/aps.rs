@@ -1,22 +1,45 @@
 pub fn decode_ssid(bytes: &[u8]) -> Option<String> {
-    if bytes.is_empty() || bytes.iter().all(|&b| b == 0) {
+    let end = bytes
+        .iter()
+        .rposition(|&b| b != 0)
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let bytes = &bytes[..end];
+    if bytes.is_empty() {
         return None;
     }
-
-    let s = String::from_utf8_lossy(bytes).trim().to_string();
-    if s.is_empty() { None } else { Some(s) }
+    let s = String::from_utf8_lossy(bytes);
+    if s.chars().any(|c| c == '\0' || c.is_control()) {
+        return None;
+    }
+    Some(s.into_owned())
 }
 
 pub const AP_FLAGS_PRIVACY: u32 = 0x1;
+pub const AP_SEC_KEY_MGMT_PSK: u32 = 0x100;
 pub const AP_SEC_KEY_MGMT_802_1X: u32 = 0x200;
+pub const AP_SEC_KEY_MGMT_OWE: u32 = 0x800;
+pub const AP_SEC_KEY_MGMT_OWE_TM: u32 = 0x1000;
+pub const AP_SEC_KEY_MGMT_SUITE_B_192: u32 = 0x2000;
 
 pub const FREQ_2_4_MIN: u32 = 2400;
 pub const FREQ_2_4_MAX_EXCL: u32 = 4900;
 pub const FREQ_5_MIN: u32 = 4900;
 pub const FREQ_6_MIN: u32 = 5925;
+pub const FREQ_6_MAX_EXCL: u32 = 7125;
 
-#[derive(Default, Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug, serde::Serialize)]
 pub struct Bands(u8);
+
+impl<'de> serde::Deserialize<'de> for Bands {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = u8::deserialize(deserializer)?;
+        Ok(Self(raw & (Self::B2G.0 | Self::B5G.0 | Self::B6G.0)))
+    }
+}
 
 impl Bands {
     pub const NONE: Self = Self(0);
@@ -26,8 +49,8 @@ impl Bands {
 
     pub fn from_freq(freq_mhz: Option<u32>) -> Self {
         match freq_mhz {
-            Some(f) if f >= FREQ_6_MIN => Self::B6G,
-            Some(f) if f >= FREQ_5_MIN => Self::B5G,
+            Some(f) if (FREQ_6_MIN..FREQ_6_MAX_EXCL).contains(&f) => Self::B6G,
+            Some(f) if (FREQ_5_MIN..FREQ_6_MIN).contains(&f) => Self::B5G,
             Some(f) if (FREQ_2_4_MIN..FREQ_2_4_MAX_EXCL).contains(&f) => Self::B2G,
             _ => Self::NONE,
         }
@@ -60,6 +83,7 @@ impl Bands {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Security {
     Open,
+    Owe,
     Wep,
     Wpa,
     Enterprise,
@@ -67,7 +91,7 @@ pub enum Security {
 
 impl Security {
     pub fn is_secured(self) -> bool {
-        !matches!(self, Self::Open)
+        !matches!(self, Self::Open | Self::Owe)
     }
 
     #[allow(dead_code)]
@@ -82,7 +106,7 @@ impl Security {
 
     fn rank(self) -> u8 {
         match self {
-            Self::Open => 0,
+            Self::Open | Self::Owe => 0,
             Self::Wep => 1,
             Self::Wpa => 2,
             Self::Enterprise => 3,
@@ -101,6 +125,8 @@ impl Security {
 pub fn classify_security(wpa_flags: u32, rsn_flags: u32, flags: u32) -> Security {
     if is_enterprise(wpa_flags, rsn_flags) {
         Security::Enterprise
+    } else if is_owe(wpa_flags, rsn_flags) {
+        Security::Owe
     } else if is_wep_only(flags, wpa_flags, rsn_flags) {
         Security::Wep
     } else if is_secured(wpa_flags, rsn_flags) {
@@ -108,6 +134,11 @@ pub fn classify_security(wpa_flags: u32, rsn_flags: u32, flags: u32) -> Security
     } else {
         Security::Open
     }
+}
+
+pub fn is_owe(wpa_flags: u32, rsn_flags: u32) -> bool {
+    let both = wpa_flags | rsn_flags;
+    both & (AP_SEC_KEY_MGMT_OWE | AP_SEC_KEY_MGMT_OWE_TM) != 0 && both & AP_SEC_KEY_MGMT_PSK == 0
 }
 
 pub fn is_secured(wpa_flags: u32, rsn_flags: u32) -> bool {
@@ -120,7 +151,8 @@ pub fn is_wep_only(flags: u32, wpa_flags: u32, rsn_flags: u32) -> bool {
 
 #[allow(dead_code)]
 pub fn is_enterprise(wpa_flags: u32, rsn_flags: u32) -> bool {
-    wpa_flags & AP_SEC_KEY_MGMT_802_1X != 0 || rsn_flags & AP_SEC_KEY_MGMT_802_1X != 0
+    let both = wpa_flags | rsn_flags;
+    both & (AP_SEC_KEY_MGMT_802_1X | AP_SEC_KEY_MGMT_SUITE_B_192) != 0
 }
 
 impl std::ops::BitOr for Bands {
@@ -197,5 +229,48 @@ mod tests {
         assert!(is_enterprise(0, 0x200));
         assert!(!is_enterprise(0x100, 0x100));
         assert!(!is_enterprise(0, 0));
+    }
+
+    #[test]
+    fn decode_preserves_spaces_and_strips_nul_padding() {
+        assert_eq!(decode_ssid(b" Home "), Some(" Home ".into()));
+        assert_eq!(decode_ssid(b" "), Some(" ".into()));
+        assert_eq!(decode_ssid(b"Home\0\0"), Some("Home".into()));
+        assert_eq!(decode_ssid(b"Ho\0me"), None);
+        assert_eq!(decode_ssid(b"a\nb"), None);
+        assert_eq!(decode_ssid(&[0]), None);
+    }
+
+    #[test]
+    fn freq_boundaries() {
+        assert_eq!(Bands::from_freq(Some(2399)), Bands::NONE);
+        assert_eq!(Bands::from_freq(Some(2400)), Bands::B2G);
+        assert_eq!(Bands::from_freq(Some(4899)), Bands::B2G);
+        assert_eq!(Bands::from_freq(Some(4900)), Bands::B5G);
+        assert_eq!(Bands::from_freq(Some(5924)), Bands::B5G);
+        assert_eq!(Bands::from_freq(Some(5925)), Bands::B6G);
+        assert_eq!(Bands::from_freq(Some(7124)), Bands::B6G);
+        assert_eq!(Bands::from_freq(Some(7125)), Bands::NONE);
+        assert_eq!(Bands::from_freq(Some(60000)), Bands::NONE);
+    }
+
+    #[test]
+    fn owe_and_suite_b_classification() {
+        assert!(is_enterprise(0x2000, 0));
+        assert!(is_owe(0x800, 0));
+        assert!(is_owe(0, 0x1000));
+        assert!(!is_owe(0x800 | 0x100, 0));
+        assert_eq!(classify_security(0x800, 0, 0), Security::Owe);
+        assert_eq!(classify_security(0x2000, 0, 0), Security::Enterprise);
+        assert_eq!(classify_security(0x100, 0, 0), Security::Wpa);
+        assert!(!Security::Owe.is_secured());
+    }
+
+    #[test]
+    fn bands_deserialize_masks_unknown_bits() {
+        let b: Bands = serde_json::from_value(serde_json::json!(0b1011)).unwrap();
+        assert_eq!(b, Bands::B2G | Bands::B5G);
+        let none: Bands = serde_json::from_value(serde_json::json!(0b1000)).unwrap();
+        assert_eq!(none, Bands::NONE);
     }
 }

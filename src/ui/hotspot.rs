@@ -1,7 +1,7 @@
 use gtk4::prelude::*;
 
 use super::list::refresh_list;
-use super::placement::open_editor;
+use super::placement::open_editor_checked;
 use super::row::{action_button_with, section_label};
 use super::state::UiHandles;
 use super::theme::themed_icon;
@@ -14,15 +14,15 @@ pub(crate) fn hotspot_section_row(h: &UiHandles) -> gtk4::ListBoxRow {
     vbox.set_margin_top(8);
     vbox.set_margin_bottom(8);
 
-    if let Some(e) = h.hotspot_error.borrow().clone() {
-        let el = gtk4::Label::new(Some(&e));
-        el.set_halign(gtk4::Align::Start);
-        el.add_css_class("error");
-        el.set_wrap(true);
-        vbox.append(&el);
-    }
+    let el = gtk4::Label::new(h.hotspot_error.borrow().as_deref());
+    el.set_halign(gtk4::Align::Start);
+    el.add_css_class("error");
+    el.set_wrap(true);
+    el.set_visible(h.hotspot_error.borrow().is_some());
+    *h.hotspot_error_label.borrow_mut() = Some(el.clone());
+    vbox.append(&el);
 
-    let pending = h.hotspot_pending.get();
+    let pending = effective_pending(h);
     if pending != 0 {
         let status = gtk4::Label::new(Some(if pending == 1 {
             "Starting hotspot…"
@@ -51,11 +51,23 @@ pub(crate) fn hotspot_section_row(h: &UiHandles) -> gtk4::ListBoxRow {
         let name = gtk4::Label::new(Some(&hs.ssid));
         name.set_halign(gtk4::Align::Start);
         name.set_hexpand(true);
+        name.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        name.set_tooltip_text(Some(&hs.ssid));
         hbox.append(&name);
         let edit = gtk4::Button::with_label("Edit");
         edit.add_css_class("flat");
-        edit.set_tooltip_text(Some("Edit"));
-        edit.connect_clicked(move |_| open_editor());
+        edit.set_tooltip_text(Some("Edit connections"));
+        edit.set_sensitive(pending == 0);
+        {
+            let h = h.clone();
+            edit.connect_clicked(move |_| {
+                if !open_editor_checked() {
+                    *h.hotspot_error.borrow_mut() =
+                        Some("Couldn't open the connection editor".into());
+                    flash_hotspot_error(&h);
+                }
+            });
+        }
         hbox.append(&edit);
         let stop = action_button_with("Stop", true, {
             let h = h.clone();
@@ -64,19 +76,13 @@ pub(crate) fn hotspot_section_row(h: &UiHandles) -> gtk4::ListBoxRow {
                     return;
                 }
                 set_hotspot_pending(&h, 2);
-                if h.cmd_tx.try_send(BackendCmd::StopHotspot).is_err() {
-                    h.hotspot_pending.set(0);
-                    h.hotspot_btn.set_sensitive(true);
-                    *h.hotspot_error.borrow_mut() =
-                        Some("Couldn't reach backend; try again".into());
-                    refresh_list(&h);
-                }
+                try_send_hotspot(&h, BackendCmd::StopHotspot);
             }
         });
         stop.set_sensitive(pending == 0);
         hbox.append(&stop);
         vbox.append(&hbox);
-        if let Some(psk) = hs.psk.as_deref() {
+        if hs.secured {
             let key_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
             let caption = gtk4::Label::new(Some("Password:"));
             caption.set_halign(gtk4::Align::Start);
@@ -84,7 +90,10 @@ pub(crate) fn hotspot_section_row(h: &UiHandles) -> gtk4::ListBoxRow {
             key_row.append(&caption);
             let key = gtk4::PasswordEntry::new();
             key.add_css_class("rnet-field");
-            key.set_text(psk);
+            key.set_text(hs.psk.as_deref().unwrap_or(""));
+            if hs.psk.is_none() {
+                key.set_placeholder_text(Some("Password unavailable"));
+            }
             key.set_editable(false);
             key.set_show_peek_icon(true);
             key.set_hexpand(true);
@@ -93,12 +102,27 @@ pub(crate) fn hotspot_section_row(h: &UiHandles) -> gtk4::ListBoxRow {
             vbox.append(&key_row);
         }
     } else {
-        if h.hotspot_ssid.borrow().is_empty() {
+        if !h.hotspot_ssid_dirty.get() && h.hotspot_ssid.borrow().is_empty() {
             *h.hotspot_ssid.borrow_mut() = String::from("RnetHotspot");
         }
-        let uplink = if let Some(wired) = h.model.borrow().wired.clone() {
-            format!("Sharing via {}", wired.id)
-        } else if let Some(active) = UiHandles::active_ssid(&h.model.borrow()) {
+        let (radio_ready, wired_id, active_ssid) = {
+            let m = h.model.borrow();
+            (
+                m.nm_online && m.wifi_enabled,
+                m.wired.clone().map(|w| w.id),
+                UiHandles::active_ssid(&m).map(|s| s.to_string()),
+            )
+        };
+        let uplink = if !radio_ready {
+            let m = h.model.borrow();
+            if m.nm_online {
+                "Wi-Fi is off".to_string()
+            } else {
+                "NetworkManager unavailable".to_string()
+            }
+        } else if let Some(wired) = wired_id {
+            format!("Sharing via {wired}")
+        } else if let Some(active) = active_ssid {
             format!("Note: starting will disconnect {active}")
         } else {
             "No internet connection to share".to_string()
@@ -117,6 +141,7 @@ pub(crate) fn hotspot_section_row(h: &UiHandles) -> gtk4::ListBoxRow {
         );
         ssid_entry.set_placeholder_text(Some("Name"));
         ssid_entry.set_text(&h.hotspot_ssid.borrow().clone());
+        ssid_entry.set_sensitive(pending == 0);
         UiHandles::track_entry(&h.hotspot_entries, &ssid_entry.clone().upcast());
         vbox.append(&ssid_entry);
 
@@ -125,7 +150,8 @@ pub(crate) fn hotspot_section_row(h: &UiHandles) -> gtk4::ListBoxRow {
         pass_entry.set_width_chars(12);
         pass_entry.set_show_peek_icon(true);
         pass_entry.set_placeholder_text(Some("Password"));
-        pass_entry.set_text(&h.hotspot_psk.borrow().clone());
+        pass_entry.set_text(h.hotspot_psk.borrow().as_str());
+        pass_entry.set_sensitive(pending == 0);
         UiHandles::track_entry(&h.hotspot_entries, &pass_entry.clone().upcast());
         vbox.append(&pass_entry);
 
@@ -134,11 +160,12 @@ pub(crate) fn hotspot_section_row(h: &UiHandles) -> gtk4::ListBoxRow {
         let cancel = gtk4::Button::with_label("Close");
         cancel.add_css_class("flat");
         let start = gtk4::Button::with_label("Start");
-        start.set_sensitive(
-            pending == 0
-                && !ssid_entry.text().trim().is_empty()
-                && (8..=63).contains(&pass_entry.text().len()),
-        );
+        start.set_sensitive(hotspot_form_ready(
+            pending,
+            &ssid_entry.text(),
+            &pass_entry.text(),
+            radio_ready,
+        ));
         btn_row.append(&cancel);
         btn_row.append(&start);
         vbox.append(&btn_row);
@@ -151,39 +178,54 @@ pub(crate) fn hotspot_section_row(h: &UiHandles) -> gtk4::ListBoxRow {
             });
         }
         {
+            let h = h.clone();
             let start_w = start.downgrade();
             let pass_w = pass_entry.downgrade();
-            let draft_ssid = h.hotspot_ssid.clone();
-            let draft_psk = h.hotspot_psk.clone();
             ssid_entry.connect_changed(move |e| {
-                *draft_ssid.borrow_mut() = e.text().to_string();
+                h.hotspot_ssid_dirty.set(true);
+                *h.hotspot_ssid.borrow_mut() = e.text().to_string();
                 let Some(pass) = pass_w.upgrade() else {
                     return;
                 };
-                *draft_psk.borrow_mut() = pass.text().to_string();
+                *h.hotspot_psk.borrow_mut() = crate::state::Secret::from(pass.text().to_string());
                 let Some(start) = start_w.upgrade() else {
                     return;
                 };
-                start.set_sensitive(
-                    !e.text().trim().is_empty() && (8..=63).contains(&pass.text().len()),
-                );
+                let radio_ready = {
+                    let m = h.model.borrow();
+                    m.nm_online && m.wifi_enabled
+                };
+                start.set_sensitive(hotspot_form_ready(
+                    h.hotspot_pending.get(),
+                    &e.text(),
+                    &pass.text(),
+                    radio_ready,
+                ));
             });
         }
         {
+            let h = h.clone();
             let start_w = start.downgrade();
             let ssid_w = ssid_entry.downgrade();
-            let draft_psk = h.hotspot_psk.clone();
             pass_entry.connect_changed(move |e| {
-                *draft_psk.borrow_mut() = e.text().to_string();
+                h.hotspot_psk_dirty.set(true);
+                *h.hotspot_psk.borrow_mut() = crate::state::Secret::from(e.text().to_string());
                 let Some(ssid) = ssid_w.upgrade() else {
                     return;
                 };
                 let Some(start) = start_w.upgrade() else {
                     return;
                 };
-                start.set_sensitive(
-                    !ssid.text().trim().is_empty() && (8..=63).contains(&e.text().len()),
-                );
+                let radio_ready = {
+                    let m = h.model.borrow();
+                    m.nm_online && m.wifi_enabled
+                };
+                start.set_sensitive(hotspot_form_ready(
+                    h.hotspot_pending.get(),
+                    &ssid.text(),
+                    &e.text(),
+                    radio_ready,
+                ));
             });
         }
         {
@@ -200,51 +242,28 @@ pub(crate) fn hotspot_section_row(h: &UiHandles) -> gtk4::ListBoxRow {
                 let Some(pass_entry) = pass_w.upgrade() else {
                     return;
                 };
-                let ssid = ssid_entry.text().trim().to_string();
-                let psk = pass_entry.text().to_string();
-                if ssid.is_empty() {
-                    *h.hotspot_error.borrow_mut() = Some("Enter a name".into());
-                    refresh_list(&h);
-                    return;
+                if submit_hotspot(&h, &ssid_entry.text(), &pass_entry.text()) {
+                    btn.grab_focus();
+                    btn.set_sensitive(false);
                 }
-                if ssid.len() > 32 {
-                    *h.hotspot_error.borrow_mut() =
-                        Some("Hotspot name is too long (32-byte limit)".into());
-                    refresh_list(&h);
-                    return;
-                }
-                if !(8..=63).contains(&psk.len()) {
-                    *h.hotspot_error.borrow_mut() = Some("Password must be 8-63 characters".into());
-                    refresh_list(&h);
-                    return;
-                }
-                if !psk.is_ascii() {
-                    *h.hotspot_error.borrow_mut() =
-                        Some("Password must use ASCII characters".into());
-                    refresh_list(&h);
-                    return;
-                }
-                h.hotspot_error.borrow_mut().take();
-                *h.hotspot_ssid.borrow_mut() = ssid.clone();
-                *h.hotspot_psk.borrow_mut() = psk.clone();
-                btn.grab_focus();
-                btn.set_sensitive(false);
-                set_hotspot_pending(&h, 1);
-                if h.cmd_tx
-                    .try_send(BackendCmd::CreateHotspot {
-                        ssid: ssid.into(),
-                        psk: psk.into(),
-                    })
-                    .is_err()
-                {
-                    h.hotspot_pending.set(0);
-                    h.hotspot_btn.set_sensitive(true);
-                    btn.set_sensitive(true);
-                    *h.hotspot_error.borrow_mut() =
-                        Some("Couldn't reach backend; try again".into());
-                }
-                refresh_list(&h);
             });
+        }
+        {
+            let h = h.clone();
+            let ssid_w = ssid_entry.downgrade();
+            let pass_w = pass_entry.downgrade();
+            let launch = move || {
+                if h.hotspot_pending.get() != 0 {
+                    return;
+                }
+                let (Some(s), Some(p)) = (ssid_w.upgrade(), pass_w.upgrade()) else {
+                    return;
+                };
+                submit_hotspot(&h, &s.text(), &p.text());
+            };
+            let launch2 = launch.clone();
+            ssid_entry.connect_activate(move |_| launch());
+            pass_entry.connect_activate(move |_| launch2());
         }
     }
 
@@ -254,23 +273,110 @@ pub(crate) fn hotspot_section_row(h: &UiHandles) -> gtk4::ListBoxRow {
     row
 }
 
+pub(crate) fn flash_hotspot_error(h: &UiHandles) {
+    if let Some(label) = h.hotspot_error_label.borrow().clone() {
+        match h.hotspot_error.borrow().as_deref() {
+            Some(e) => {
+                label.set_text(e);
+                label.set_visible(true);
+            }
+            None => label.set_visible(false),
+        }
+    }
+}
+
+pub(crate) fn try_send_hotspot(h: &UiHandles, cmd: BackendCmd) -> bool {
+    if h.cmd_tx.try_send(cmd).is_ok() {
+        return true;
+    }
+    set_hotspot_pending(h, 0);
+    *h.hotspot_error.borrow_mut() = Some("Couldn't reach backend; try again".into());
+    flash_hotspot_error(h);
+    refresh_list(h);
+    false
+}
+
+fn hotspot_form_ready(pending: u8, ssid: &str, psk: &str, radio_ready: bool) -> bool {
+    pending == 0 && radio_ready && !ssid.trim().is_empty() && (8..=63).contains(&psk.len())
+}
+
+fn validate_hotspot_form(ssid: &str, psk: &str) -> Option<&'static str> {
+    if ssid.trim().is_empty() {
+        return Some("Enter a name");
+    }
+    if ssid.len() > 32 {
+        return Some("Hotspot name is too long (32-byte limit)");
+    }
+    if !(8..=63).contains(&psk.len()) {
+        return Some("Password must be 8-63 characters");
+    }
+    if !psk.is_ascii() {
+        return Some("Password must use ASCII characters");
+    }
+    None
+}
+
+fn submit_hotspot(h: &UiHandles, ssid: &str, psk: &str) -> bool {
+    let ssid = ssid.trim().to_string();
+    if let Some(msg) = validate_hotspot_form(&ssid, psk) {
+        *h.hotspot_error.borrow_mut() = Some(msg.into());
+        flash_hotspot_error(h);
+        return false;
+    }
+    h.hotspot_error.borrow_mut().take();
+    flash_hotspot_error(h);
+    *h.hotspot_ssid.borrow_mut() = ssid.clone();
+    *h.hotspot_psk.borrow_mut() = crate::state::Secret::from(psk);
+    set_hotspot_pending(h, 1);
+    try_send_hotspot(
+        h,
+        BackendCmd::CreateHotspot {
+            ssid: ssid.into(),
+            psk: psk.into(),
+        },
+    )
+}
+
 pub(crate) fn set_hotspot_pending(h: &UiHandles, value: u8) {
+    let generation = h.hotspot_pending_gen.get() + 1;
+    h.hotspot_pending_gen.set(generation);
     h.hotspot_pending.set(value);
     h.hotspot_btn.set_sensitive(value == 0);
     if value != 0 {
+        refresh_list(h);
         let h2 = h.clone();
         gtk4::glib::timeout_add_local_once(std::time::Duration::from_secs(90), move || {
-            if h2.hotspot_pending.get() == value {
+            if h2.hotspot_pending_gen.get() == generation && h2.hotspot_pending.get() == value {
                 h2.hotspot_pending.set(0);
                 h2.hotspot_btn.set_sensitive(true);
+                let active = UiHandles::hotspot_active(&h2.model.borrow());
+                if (value == 1 && !active) || (value == 2 && active) {
+                    *h2.hotspot_error.borrow_mut() =
+                        Some("Hotspot operation timed out; check NetworkManager".into());
+                }
                 refresh_list(&h2);
             }
         });
     }
 }
 
+pub(crate) fn effective_pending(h: &UiHandles) -> u8 {
+    let local = h.hotspot_pending.get();
+    if local != 0 {
+        local
+    } else {
+        h.model
+            .borrow()
+            .hotspot
+            .as_ref()
+            .map(|x| x.pending)
+            .unwrap_or(0)
+    }
+}
+
 pub(crate) fn hotspot_shown(h: &UiHandles) -> bool {
     h.hotspot_expanded.get()
+        || effective_pending(h) != 0
         || UiHandles::hotspot_active(&h.model.borrow())
         || h.hotspot_error.borrow().is_some()
 }
@@ -313,6 +419,33 @@ pub(crate) fn ensure_hotspot_card(h: &UiHandles) -> (gtk4::Revealer, gtk4::ListB
     pair
 }
 
+fn section_text(row: &gtk4::ListBoxRow) -> Option<String> {
+    let bx = row.child()?.downcast::<gtk4::Box>().ok()?;
+    bx.first_child()?
+        .downcast::<gtk4::Label>()
+        .ok()
+        .map(|l| l.text().to_string())
+}
+
+fn insert_hotspot_row(h: &UiHandles, row: &gtk4::ListBoxRow) {
+    let mut idx = 0i32;
+    let mut child = h.list.first_child();
+    while let Some(c) = child {
+        if let Ok(r) = c.clone().downcast::<gtk4::ListBoxRow>()
+            && matches!(
+                section_text(&r).as_deref(),
+                Some("Connected") | Some("Available")
+            )
+        {
+            h.list.insert(row, idx);
+            return;
+        }
+        idx += 1;
+        child = c.next_sibling();
+    }
+    h.list.append(row);
+}
+
 pub(crate) fn expand_hotspot(h: &UiHandles) {
     if h.expanded.borrow().is_some() {
         super::row::set_expanded(h, None);
@@ -325,9 +458,9 @@ pub(crate) fn expand_hotspot(h: &UiHandles) {
     h.hotspot_error.borrow_mut().take();
     let (rev, row) = ensure_hotspot_card(h);
     h.anim_until
-        .set(gtk4::glib::monotonic_time() / 1000 + crate::ui::motion::REVEAL_MS as i64);
+        .set(gtk4::glib::monotonic_time() / 1000 + crate::ui::motion::reveal_ms() as i64);
     if row.parent().is_none() {
-        refresh_list(h);
+        insert_hotspot_row(h, &row);
     }
     let extra = rev
         .child()
@@ -342,12 +475,14 @@ pub(crate) fn expand_hotspot(h: &UiHandles) {
         h.hotspot_extra.set(extra);
         (h.grow)(extra);
     }
+    (h.fit)();
+    super::row::animate_scroll_to(h, 0.0);
     if rev.is_mapped() {
         rev.set_reveal_child(true);
     }
     let h2 = h.clone();
     gtk4::glib::timeout_add_local_once(
-        std::time::Duration::from_millis(crate::ui::motion::REVEAL_MS as u64 + 40),
+        std::time::Duration::from_millis(crate::ui::motion::reveal_ms() as u64 + 40),
         move || {
             (h2.fit)();
         },
@@ -374,7 +509,7 @@ pub(crate) fn collapse_hotspot(h: &UiHandles) {
         })
         .unwrap_or(0);
     h.anim_until
-        .set(gtk4::glib::monotonic_time() / 1000 + crate::ui::motion::REVEAL_MS as i64);
+        .set(gtk4::glib::monotonic_time() / 1000 + crate::ui::motion::reveal_ms() as i64);
     (h.grow)(0);
     tracing::debug!(
         reveals = rev.reveals_child(),
@@ -388,12 +523,51 @@ pub(crate) fn collapse_hotspot(h: &UiHandles) {
     let closing = h.hotspot_closing.clone();
     gtk4::glib::timeout_add_local_once(
         std::time::Duration::from_millis(
-            (crate::ui::motion::REVEAL_MS + crate::ui::motion::CLOSE_DELAY_MS + 20) as u64,
+            (crate::ui::motion::reveal_ms() + crate::ui::motion::CLOSE_DELAY_MS + 20) as u64,
         ),
         move || {
             closing.set(false);
+            if h2.hotspot_expanded.get() {
+                return;
+            }
             refresh_list(&h2);
             (h2.fit)();
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{hotspot_form_ready, validate_hotspot_form};
+
+    #[test]
+    fn form_ready_gates_pending_and_radio() {
+        assert!(hotspot_form_ready(0, "Home", "12345678", true));
+        assert!(!hotspot_form_ready(1, "Home", "12345678", true));
+        assert!(!hotspot_form_ready(2, "Home", "12345678", true));
+        assert!(!hotspot_form_ready(0, "Home", "12345678", false));
+        assert!(!hotspot_form_ready(0, "  ", "12345678", true));
+        assert!(!hotspot_form_ready(0, "Home", "short", true));
+        assert!(!hotspot_form_ready(0, "Home", &"a".repeat(64), true));
+        assert!(hotspot_form_ready(0, "Home", &"a".repeat(63), true));
+    }
+
+    #[test]
+    fn validate_form_messages() {
+        assert_eq!(validate_hotspot_form("", "12345678"), Some("Enter a name"));
+        assert_eq!(
+            validate_hotspot_form(&"a".repeat(33), "12345678"),
+            Some("Hotspot name is too long (32-byte limit)")
+        );
+        assert_eq!(
+            validate_hotspot_form("Home", "short"),
+            Some("Password must be 8-63 characters")
+        );
+        assert_eq!(
+            validate_hotspot_form("Home", "pässwörd123"),
+            Some("Password must use ASCII characters")
+        );
+        assert_eq!(validate_hotspot_form("Home", "12345678"), None);
+        assert_eq!(validate_hotspot_form("  Home  ", "12345678"), None);
+    }
 }

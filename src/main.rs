@@ -1,5 +1,7 @@
 mod auto;
+mod connect_flow;
 mod nm_client;
+mod popup_spawn;
 mod secret_agent;
 mod session;
 mod state;
@@ -49,9 +51,15 @@ fn claim_instance_lock() -> Result<()> {
             std::fs::write(&lock, std::process::id().to_string())?;
             return Ok(());
         }
-        let live = std::fs::read_to_string(&lock)
+        let mut text = std::fs::read_to_string(&lock).unwrap_or_default();
+        if text.trim().is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            text = std::fs::read_to_string(&lock).unwrap_or_default();
+        }
+        let live = text
+            .trim()
+            .parse::<u32>()
             .ok()
-            .and_then(|text| text.trim().parse::<u32>().ok())
             .filter(|pid| *pid != std::process::id())
             .is_some_and(process_is_rnetapplet);
         if live {
@@ -234,13 +242,31 @@ fn main() -> Result<()> {
         .max_blocking_threads(4)
         .build()?;
     let (client, initial) = rt.block_on(async {
-        let client = Arc::new(nm_client::NmClient::connect().await?);
-        info!(version = %client.version().await?, "connected to NetworkManager");
-        let initial = client.refresh_model().await.unwrap_or_else(|e| {
-            tracing::warn!("initial model refresh failed: {e:#}");
-            state::Model::empty()
-        });
-        anyhow::Ok((client, initial))
+        let mut last_err: Option<anyhow::Error> = None;
+        for attempt in 0..30 {
+            let probe = async {
+                let client = Arc::new(nm_client::NmClient::connect().await?);
+                let version = client.version().await?;
+                anyhow::Ok((client, version))
+            }
+            .await;
+            match probe {
+                Ok((client, version)) => {
+                    info!(version = %version, attempt, "connected to NetworkManager");
+                    let initial = client.refresh_model().await.unwrap_or_else(|e| {
+                        tracing::warn!("initial model refresh failed: {e:#}");
+                        state::Model::empty()
+                    });
+                    return anyhow::Ok((client, initial));
+                }
+                Err(e) => {
+                    tracing::warn!(attempt, "NetworkManager not reachable yet: {e:#}");
+                    last_err = Some(e);
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("NetworkManager unreachable")))
     })?;
     let (model_feed_tx, model_feed_rx) = async_channel::bounded::<state::UiEvent>(64);
     let (toggle_tx, toggle_rx) = async_channel::bounded::<Option<(i32, i32)>>(4);
@@ -299,7 +325,7 @@ async fn connect_saved_test(ssid: &str, psk: Option<&str>) -> Result<()> {
     let prev = client
         .active_wifi_snapshot()
         .await
-        .map(|(profile, ssid)| nm_client::connect::PrevWifi { profile, ssid });
+        .map(|(profile, ssid, _device)| nm_client::connect::PrevWifi { profile, ssid });
     let mut commit = None;
     match psk {
         Some(secret) => {
@@ -370,7 +396,7 @@ async fn hotspot_test_run() -> Result<()> {
     println!("before: active={}", before.as_deref().unwrap_or("(none)"));
     let started = client.create_hotspot().await?;
     let (ssid, psk) = (started.ssid, started.psk);
-    println!("hotspot created: ssid={ssid} psk={psk}");
+    println!("hotspot created: ssid={ssid} psk={}", psk.as_str());
     for i in 0..10 {
         tokio::time::sleep(Duration::from_secs(3)).await;
         let m = client.refresh_model().await?;
@@ -502,6 +528,7 @@ async fn backend_main(
     let secrets = secret_agent::SecretStore::new();
     let hotspot_expected = Arc::new(AtomicBool::new(false));
     let hotspot_busy = Arc::new(AtomicBool::new(false));
+    let hotspot_epoch = Arc::new(AtomicU64::new(0));
     let hotspot_prev: Arc<tokio::sync::Mutex<Option<nm_client::hotspot::HotspotPrev>>> =
         Arc::new(tokio::sync::Mutex::new(None));
     let hotspot_task: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>> =
@@ -533,6 +560,7 @@ async fn backend_main(
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut offline = false;
+            let mut fail_streak = 0u32;
             let mut ticks = 0u64;
             loop {
                 tick.tick().await;
@@ -548,6 +576,7 @@ async fn backend_main(
                     log_allocator_stats();
                 }
                 if client.nm.version().await.is_ok() {
+                    fail_streak = 0;
                     if offline {
                         offline = false;
                         info!("NetworkManager back, refreshing");
@@ -564,10 +593,17 @@ async fn backend_main(
                     }
                     continue;
                 }
+                fail_streak += 1;
                 if !offline {
                     offline = true;
                     tracing::warn!("NetworkManager unreachable, showing last-known state");
                     refresher.publish_with(|m| m.nm_online = false);
+                }
+                if fail_streak >= 12 {
+                    tracing::warn!(
+                        "NetworkManager unreachable for {fail_streak} checks; exiting so the service restarts with a fresh connection"
+                    );
+                    std::process::exit(1);
                 }
             }
         }
@@ -647,15 +683,34 @@ async fn backend_main(
         let watch_rx = watch_rx.clone();
         tokio::spawn(async move {
             let mut rx = watch_rx;
+            let mut pending: Option<Arc<state::Model>> = None;
+            let mut dropped = 0u64;
             loop {
-                if rx.changed().await.is_err() {
-                    break;
-                }
-                let m = rx.borrow().clone();
+                let m = match pending.take() {
+                    Some(m) => m,
+                    None => {
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                        rx.borrow().clone()
+                    }
+                };
                 match tray_sender.try_send(m) {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        if dropped > 0 {
+                            tracing::info!("tray caught up after {dropped} deferred models");
+                            dropped = 0;
+                        }
+                    }
                     Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
-                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(m)) => {
+                        dropped += 1;
+                        if dropped == 1 || dropped.is_multiple_of(50) {
+                            tracing::warn!("tray not consuming models ({dropped} deferred)");
+                        }
+                        pending = Some(m);
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
                 }
             }
         })
@@ -692,118 +747,16 @@ async fn backend_main(
             }
         }
     });
-    struct PopupProc {
-        child: tokio::process::Child,
-        stdin: tokio::process::ChildStdin,
-    }
-    async fn write_event(
-        stdin: &mut tokio::process::ChildStdin,
-        ev: &state::UiEvent,
-    ) -> std::io::Result<()> {
-        use tokio::io::AsyncWriteExt as _;
-        let mut line = serde_json::to_vec(ev)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        line.push(b'\n');
-        stdin.write_all(&line).await?;
-        stdin.flush().await
-    }
-    async fn spawn_popup(
-        watch_rx: &state::ModelRx,
-        tray_ev_tx: &async_channel::Sender<tray::TrayEvent>,
-        visible: &Arc<AtomicBool>,
-        pos: Option<(i32, i32)>,
-        prewarm: bool,
-    ) -> Option<PopupProc> {
-        let exe = std::env::current_exe().ok()?;
-        let sibling = exe.parent().map(|d| d.join("rnetapplet-popup"));
-        let mut child = match sibling.filter(|p| p.is_file()) {
-            Some(path) => tokio::process::Command::new(path),
-            None => tokio::process::Command::new("rnetapplet-popup"),
-        };
-        child.arg("--popup-child");
-        if prewarm {
-            child.arg("--prewarm");
-        }
-        child.env("MALLOC_TRIM_THRESHOLD_", "65536");
-        child.env("MALLOC_MMAP_THRESHOLD_", "131072");
-        child.env("MALLOC_ARENA_MAX", "2");
-        if let Some(target) = session::resolve().await {
-            child.env("WAYLAND_DISPLAY", &target.wayland_display);
-            child.env("XDG_SESSION_TYPE", "wayland");
-            child.env("GDK_BACKEND", "wayland");
-            match &target.display {
-                Some(display) => {
-                    child.env("DISPLAY", display);
-                }
-                None => {
-                    child.env_remove("DISPLAY");
-                }
-            }
-            if let Some(desktop) = &target.xdg_current_desktop {
-                child.env("XDG_CURRENT_DESKTOP", desktop);
-            }
-            if let Some(bus) = &target.dbus_session_bus_address {
-                child.env("DBUS_SESSION_BUS_ADDRESS", bus);
-            }
-            if let Some(runtime) = &target.xdg_runtime_dir {
-                child.env("XDG_RUNTIME_DIR", runtime);
-            }
-        }
-        if let Some((x, y)) = pos {
-            child
-                .arg("--popup-x")
-                .arg(x.to_string())
-                .arg("--popup-y")
-                .arg(y.to_string());
-        }
-        let mut child = child
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()
-            .ok()?;
-        let mut stdin = child.stdin.take()?;
-        let stdout = child.stdout.take()?;
-        let tray_ev_tx = tray_ev_tx.clone();
-        let visible_reader = visible.clone();
-        tokio::spawn(async move {
-            use tokio::io::AsyncBufReadExt as _;
-            let mut lines = tokio::io::BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line)
-                    && let Some(vis) = value
-                        .get("PopupVisibility")
-                        .and_then(serde_json::Value::as_bool)
-                {
-                    visible_reader.store(vis, Ordering::Relaxed);
-                    continue;
-                }
-                if let Ok(cmd) = serde_json::from_str::<state::BackendCmd>(&line)
-                    && tray_ev_tx.send(cmd).await.is_err()
-                {
-                    break;
-                }
-            }
-        });
-        let initial = state::UiEvent::Model(watch_rx.borrow().clone());
-        if write_event(&mut stdin, &initial).await.is_err() {
-            return None;
-        }
-        if !prewarm {
-            visible.store(true, Ordering::Relaxed);
-        }
-        Some(PopupProc { child, stdin })
-    }
     let popup_manager = {
         let watch_rx = watch_rx.clone();
         let tray_ev_tx = tray_ev_tx.clone();
         let popup_visible = popup_visible.clone();
         tokio::spawn(async move {
-            let mut proc: Option<PopupProc>;
+            let mut proc: Option<popup_spawn::PopupProc>;
             let mut last_popup_hs = false;
             tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-            proc = spawn_popup(&watch_rx, &tray_ev_tx, &popup_visible, None, true).await;
+            proc =
+                popup_spawn::spawn_popup(&watch_rx, &tray_ev_tx, &popup_visible, None, true).await;
             loop {
                 if let Some(p) = proc.as_mut() {
                     match p.child.try_wait() {
@@ -823,13 +776,13 @@ async fn backend_main(
                         };
                         let mut reused = false;
                         if let Some(p) = proc.as_mut()
-                            && write_event(&mut p.stdin, &ev).await.is_ok()
+                            && popup_spawn::write_event(&mut p.stdin, &ev).await.is_ok()
                         {
                             reused = true;
                         }
                         if !reused {
                             popup_visible.store(false, Ordering::Relaxed);
-                            proc = spawn_popup(
+                            proc = popup_spawn::spawn_popup(
                                 &watch_rx,
                                 &tray_ev_tx,
                                 &popup_visible,
@@ -849,7 +802,7 @@ async fn backend_main(
                             }
                         }
                         if let Some(p) = proc.as_mut()
-                            && write_event(&mut p.stdin, &ev).await.is_err()
+                            && popup_spawn::write_event(&mut p.stdin, &ev).await.is_err()
                         {
                             proc = None;
                             popup_visible.store(false, Ordering::Relaxed);
@@ -859,7 +812,7 @@ async fn backend_main(
             }
         })
     };
-    let ctx = ConnectCtx {
+    let ctx = connect_flow::ConnectCtx {
         client: client.clone(),
         watch_rx: watch_rx.clone(),
         model_feed: model_feed.clone(),
@@ -873,725 +826,695 @@ async fn backend_main(
             refresher.request(nm_client::signals::Cmd::Refresh)
         };
     }
-    async fn scan_once_now(client: &Arc<nm_client::NmClient>) -> bool {
-        let path = client.wifi_device_path().await.ok().flatten();
-        let Some(path) = path else {
-            return false;
-        };
-        client
-            .scan_and_wait(&path, nm_client::SCAN_WAIT)
-            .await
-            .unwrap_or(false)
-    }
-    async fn with_bus_timeout<T>(
-        secs: u64,
-        what: &str,
-        fut: impl std::future::Future<Output = T>,
-    ) -> Option<T> {
-        match tokio::time::timeout(std::time::Duration::from_secs(secs), fut).await {
-            Ok(v) => Some(v),
-            Err(_) => {
-                tracing::warn!("{what} timed out after {secs}s; carrying on");
-                None
-            }
-        }
-    }
-    async fn restore_hotspot_prev(
-        client: &nm_client::NmClient,
-        prev: &nm_client::hotspot::HotspotPrev,
-    ) -> bool {
-        if let Some(up) = client.active_ssid().await.unwrap_or(None) {
-            tracing::info!(ssid = %up.as_str(), "station already back after hotspot; leaving it");
-            return true;
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
-        if let Some(up) = client.active_ssid().await.unwrap_or(None) {
-            tracing::info!(ssid = %up.as_str(), "station already back after hotspot; leaving it");
-            return true;
-        }
-        for attempt in 1..=3 {
-            if client.reactivate_hotspot_prev(prev).await.is_ok() {
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                if client.active_ssid().await.unwrap_or(None).as_deref() == Some(prev.ssid.as_str())
-                {
-                    tracing::info!(ssid = %prev.ssid, "station restored after hotspot");
-                    return true;
-                }
-                tracing::warn!(ssid = %prev.ssid, attempt, "station reactivation did not land");
-            } else {
-                tracing::warn!(ssid = %prev.ssid, attempt, "station reactivation failed");
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            }
-        }
-        false
-    }
-    #[derive(Clone)]
-    struct ConnectCtx {
-        client: Arc<nm_client::NmClient>,
-        watch_rx: state::ModelRx,
-        model_feed: async_channel::Sender<state::UiEvent>,
-        refresher: Arc<nm_client::signals::Refresher>,
-        secrets: Arc<secret_agent::SecretStore>,
-        scan_frozen: Arc<AtomicBool>,
-        connect_epoch: Arc<AtomicU64>,
-    }
-    enum ConnectKind {
-        Open,
-        Saved,
-        Secure(state::Secret),
-        RetrySaved(state::Secret),
-        Hidden {
-            psk: state::Secret,
-            identity: String,
-            enterprise: bool,
-            options: state::EnterpriseOptions,
-        },
-        Enterprise {
-            identity: String,
-            password: state::Secret,
-            options: state::EnterpriseOptions,
-        },
-    }
-    async fn guarded_connect(ctx: ConnectCtx, ssid: state::Ssid, kind: ConnectKind) {
-        let mine = ctx.connect_epoch.fetch_add(1, Ordering::Relaxed) + 1;
-        tracing::info!(ssid = %ssid.as_str(), "connect started");
-        ctx.scan_frozen.store(true, Ordering::Relaxed);
-        let prev = with_bus_timeout(8, "previous-connection snapshot", async {
-            ctx.client
-                .active_wifi_snapshot()
-                .await
-                .map(|(p, s)| nm_client::connect::PrevWifi {
-                    profile: p,
-                    ssid: s,
-                })
-        })
-        .await
-        .flatten();
-        tracing::info!(ssid = %ssid.as_str(), "connect past snapshot");
-        let refresh: Arc<dyn Fn() + Send + Sync> = Arc::new({
-            let refresher = ctx.refresher.clone();
-            move || refresher.request(nm_client::signals::Cmd::Refresh)
-        });
-        let outcome = match kind {
-            ConnectKind::Open => {
-                tokio::time::timeout(CONNECT_TIMEOUT, ctx.client.connect_open(ssid.as_str())).await
-            }
-            ConnectKind::Saved => {
-                tokio::time::timeout(CONNECT_TIMEOUT, ctx.client.connect_saved(ssid.as_str())).await
-            }
-            ConnectKind::Secure(psk) => {
-                tokio::time::timeout(
-                    CONNECT_TIMEOUT,
-                    ctx.client.connect_secure(ssid.as_str(), psk, &ctx.secrets),
-                )
-                .await
-            }
-            ConnectKind::RetrySaved(psk) => {
-                tokio::time::timeout(
-                    CONNECT_TIMEOUT,
-                    ctx.client
-                        .retry_saved_with_psk(ssid.as_str(), psk, &ctx.secrets),
-                )
-                .await
-            }
-            ConnectKind::Hidden {
-                psk,
-                identity,
-                enterprise,
-                options,
-            } => {
-                tokio::time::timeout(
-                    CONNECT_TIMEOUT,
-                    ctx.client.connect_hidden(
-                        ssid.as_str(),
-                        psk,
-                        &identity,
-                        enterprise,
-                        &options,
-                        &ctx.secrets,
-                    ),
-                )
-                .await
-            }
-            ConnectKind::Enterprise {
-                identity,
-                password,
-                options,
-            } => {
-                tokio::time::timeout(
-                    CONNECT_TIMEOUT,
-                    ctx.client.connect_enterprise(
-                        ssid.as_str(),
-                        &identity,
-                        password,
-                        &options,
-                        &ctx.secrets,
-                    ),
-                )
-                .await
-            }
-        };
-        match outcome {
-            Ok(Ok(o)) => {
-                ctx.client
-                    .watch_attempt(
-                        &ssid,
-                        &o.active,
-                        prev,
-                        o.created,
-                        o.commit,
-                        o.persist_on_success,
-                        &ctx.secrets,
-                        &ctx.model_feed,
-                        &ctx.watch_rx,
-                        &refresh,
-                        &ctx.connect_epoch,
-                        mine,
-                    )
-                    .await;
-            }
-            Ok(Err(e)) => {
-                ctx.scan_frozen.store(false, Ordering::Relaxed);
-                tracing::warn!("connect {} failed: {e:#}", ssid);
-                if ctx.connect_epoch.load(Ordering::Relaxed) != mine {
-                    tracing::info!(ssid = %ssid.as_str(), "superseded; skipping stale failure handling");
-                    return;
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
-                if ctx.connect_epoch.load(Ordering::Relaxed) != mine
-                    || ctx.watch_rx.borrow().active_ssid.is_some()
-                {
-                    tracing::info!(ssid = %ssid.as_str(), "link already back; skipping restore");
-                } else if let Some(p) = prev
-                    && p.ssid.as_str() != ssid.as_str()
-                {
-                    let _ = ctx.client.reactivate_previous(&p.ssid, &p.profile).await;
-                }
-                let _ = ctx.model_feed.try_send(state::UiEvent::SsidError {
-                    ssid: ssid.clone(),
-                    message: state::MSG_FAILED.into(),
+    fn desktop_notify(summary: &str, body: &str) {
+        match std::process::Command::new("notify-send")
+            .arg("rnetapplet")
+            .arg(format!("{summary}: {body}"))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
                 });
             }
-            Err(_) => {
-                ctx.scan_frozen.store(false, Ordering::Relaxed);
-                tracing::warn!("connect {} timed out", ssid);
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_secs(3),
-                    ctx.client.dispose_stuck_activation(ssid.as_str()),
-                )
-                .await;
-                if ctx.connect_epoch.load(Ordering::Relaxed) != mine {
-                    tracing::info!(ssid = %ssid.as_str(), "superseded; skipping stale failure handling");
-                    return;
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
-                if ctx.connect_epoch.load(Ordering::Relaxed) != mine
-                    || ctx.watch_rx.borrow().active_ssid.is_some()
-                {
-                    tracing::info!(ssid = %ssid.as_str(), "link already back; skipping restore");
-                } else if let Some(p) = prev
-                    && p.ssid.as_str() != ssid.as_str()
-                {
-                    let _ = ctx.client.reactivate_previous(&p.ssid, &p.profile).await;
-                }
-                let _ = ctx.model_feed.try_send(state::UiEvent::SsidError {
-                    ssid: ssid.clone(),
-                    message: state::MSG_FAILED.into(),
-                });
+            Err(e) => {
+                tracing::warn!("could not launch notify-send: {e}");
             }
         }
-        if ctx.connect_epoch.load(Ordering::Relaxed) == mine {
-            ctx.scan_frozen.store(false, Ordering::Relaxed);
-        }
-        ctx.refresher.request(nm_client::signals::Cmd::Refresh);
     }
-    let mut last_scan_done: Option<std::time::Instant> = None;
+
+    fn hotspot_failed_notify(popup_visible: &AtomicBool, body: &str) {
+        if !popup_visible.load(Ordering::Relaxed) {
+            desktop_notify("Hotspot failed", body);
+        }
+    }
+
+    let last_scan_done = Arc::new(tokio::sync::Mutex::new(None::<std::time::Instant>));
+    let mut shutdown = Box::pin(shutdown_signal());
     loop {
         tokio::select! {
-                                                            _ = shutdown_signal() => {
-                                                                info!("shutdown signal received");
-                                                                break;
-                                                            }
-                                                            ev = tray_ev_rx.recv() => {
-                                                                let cmd = match ev {
-                                                                    Ok(cmd) => cmd,
-                                                                    Err(_) => break,
-                                                                };
-                                                                match cmd {
-                                                                    state::BackendCmd::Rescan => {
-                                                                        let frozen = scan_frozen.load(Ordering::Relaxed);
-                                                                        let fresh = last_scan_done.is_some_and(|t| {
-                                                                            t.elapsed() < std::time::Duration::from_secs(30)
-                                                                        });
-                                                                        if !frozen && !fresh && !client.scan_completed_recently(30) {
-                                                                            let mut scanned =
-                                                                                with_bus_timeout(20, "manual scan", scan_once_now(&client))
-                                                                                    .await
-                                                                                    .is_some_and(|ok| ok);
-                                                                            if !scanned {
-                                                                                tracing::info!(
-                                                                                    "scan not accepted; retrying after the NM scan window"
-                                                                                );
-                                                                                tokio::time::sleep(std::time::Duration::from_secs(11)).await;
-                                                                                if !client.scan_completed_recently(30) {
-                                                                                    scanned = with_bus_timeout(
-                                                                                        20,
-                                                                                        "manual scan retry",
-                                                                                        scan_once_now(&client),
-                                                                                    )
-                                                                                    .await
-                                                                                    .is_some_and(|ok| ok);
-                                                                                }
-                                                                            }
-                                                                            if scanned {
-                                                                                last_scan_done = Some(std::time::Instant::now());
-                                                                            } else {
-                                                                                tracing::info!("manual scan did not run");
-                                                                            }
-                                                                        } else {
-                                                                            refresher.request(nm_client::signals::Cmd::Scan);
-                                                                        }
-                                                                        settle!();
-                                                                    }
-                                                                    state::BackendCmd::Refresh => {
-                                                                        refresher.request(nm_client::signals::Cmd::Refresh);
-                                                                    }
-                                                                    state::BackendCmd::SetWifi(on) => {
-                                                                        info!(on, "Wi-Fi toggle requested");
-                                                                        if radio_busy.swap(true, Ordering::Relaxed) {
-                                                                            tracing::info!("radio already changing state; dropping duplicate toggle");
-                                                                        } else {
-                                                                            if let Some(Err(e)) = with_bus_timeout(10, "Wi-Fi toggle", async {
-                                                                                client.set_wireless_enabled(on).await
-                                                                            })
-                                                                            .await
-                                                                            {
-                                                                                tracing::warn!("set_wireless_enabled failed: {e:#}");
-                                                                            }
-                                                                            radio_busy.store(false, Ordering::Relaxed);
-                                                                        }
-                                                                        settle!();
-                                                                    }
-                                                                    state::BackendCmd::SetAirplane(on) => {
-                                                                        info!(on, "airplane mode requested");
-                                                                        if radio_busy.swap(true, Ordering::Relaxed) {
-                                                                            tracing::info!("radio already changing state; dropping duplicate toggle");
-                                                                        } else {
-                                                                            if let Some(Err(e)) = with_bus_timeout(10, "airplane toggle", async {
-                                                                                client.set_airplane_mode(on).await
-                                                                            })
-                                                                            .await
-                                                                            {
-                                                                                tracing::warn!("set_airplane_mode failed: {e:#}");
-                                                                            }
-                                                                            radio_busy.store(false, Ordering::Relaxed);
-                                                                        }
-                                                                        settle!();
-                                                                    }
-                                                                    state::BackendCmd::ConnectOpen(ssid) => {
-                                                                        info!(ssid = %ssid.as_str(), "connect requested (open)");
-                                                                        tokio::spawn(guarded_connect(ctx.clone(), ssid, ConnectKind::Open));
-                                                                    }
-                                                                    state::BackendCmd::ConnectSaved(ssid) => {
-                                                                        info!(ssid = %ssid.as_str(), "connect requested (saved profile)");
-                                                                        tokio::spawn(guarded_connect(ctx.clone(), ssid, ConnectKind::Saved));
-                                                                    }
-                                                                    state::BackendCmd::ConnectSecure { ssid, psk } => {
-                                                                        info!(ssid = %ssid.as_str(), "connect requested (inline password)");
-                                                                        tokio::spawn(guarded_connect(ctx.clone(), ssid, ConnectKind::Secure(psk)));
-                                                                    }
-                                                                    state::BackendCmd::ConnectEnterprise { ssid, identity, password, options } => {
-                                                                        info!(ssid = %ssid.as_str(), "connect requested (enterprise)");
-                                                                        tokio::spawn(guarded_connect(ctx.clone(), ssid, ConnectKind::Enterprise { identity, password, options }));
-                                                                    }
-                                                                    state::BackendCmd::ProvideEnterpriseSecret { ssid, path, identity, password, options } => {
-                                                                        info!(%ssid, %path, "enterprise secret provided");
-                                                                        if let Err(e) = nm_client::connect::validate_eap_password(password.as_str()) {
-                                                                            tracing::warn!("rejected invalid enterprise password for {path}: {e:#}");
-                                                                        } else if secrets.provide(&path, password.as_str().to_string()).await {
-                                                                            tracing::info!(%ssid, "live enterprise secret request answered");
-                                                                        } else {
-                                                                            tracing::info!(%ssid, "no pending enterprise request; activating profile");
-                                                                            tokio::spawn(guarded_connect(ctx.clone(), ssid, ConnectKind::Enterprise { identity, password, options }));
-                                                                        }
-                                                                        settle!();
-                                                                    }
-                                                                    state::BackendCmd::DisconnectActive => {
-                                                                        info!("disconnect requested");
-                                                                        *last_manual_disconnect.lock().await = Some(std::time::Instant::now());
-                                                                        if let Some(Err(e)) = with_bus_timeout(10, "disconnect", async {
-                                                                            client.disconnect_active().await
-                                                                        })
-                                                                        .await
-                                                                        {
-                                                                            tracing::warn!("disconnect failed: {e:#}");
-                                                                        }
-                                                                        settle!();
-                                                                    }
-                                                                    state::BackendCmd::ActivateVpn(id) => {
-                                                                        info!(id, "vpn activate requested");
-                                                                        if let Err(e) = client.activate_vpn(&id).await {
-                                                                            tracing::warn!("activate vpn {id} failed: {e:#}");
-                                                                            let _ = model_feed.try_send(state::UiEvent::VpnError {
-                                                                                id: id.clone(),
-                                                                                message: "Couldn't start VPN".into(),
-                                                                            });
-                                                                        }
-                                                                        settle!();
-                                                                    }
-                                                                    state::BackendCmd::DeactivateVpn(id) => {
-                                                                        info!(id, "vpn deactivate requested");
-                                                                        if let Err(e) = client.deactivate_vpn(&id).await {
-                                                                            tracing::warn!("deactivate vpn {id} failed: {e:#}");
-                                                                            let _ = model_feed.try_send(state::UiEvent::VpnError {
-                                                                                id: id.clone(),
-                                                                                message: "Couldn't stop VPN".into(),
-                                                                            });
-                                                                        }
-                                                                        settle!();
-                                                                    }
-                                                                    state::BackendCmd::ProvideSecret { ssid, path, psk } => {
-                                                                        info!(%ssid, %path, "retry password provided");
-                                                                        if let Err(e) = nm_client::connect::validate_psk(psk.as_str()) {
-                                                                            tracing::warn!("rejected invalid retry password for {path}: {e:#}");
-                                                                        } else if secrets.provide(&path, psk.to_string()).await {
-                                                                            tracing::info!(%ssid, "live secret request answered");
-                                                                        } else {
-                                                                            tracing::info!(%ssid, "no pending secret request; retrying profile");
-                                                                            tokio::spawn(guarded_connect(ctx.clone(), ssid, ConnectKind::RetrySaved(psk)));
-                                                                        }
-                                                                        settle!();
-                                                                    }
-                                                                    state::BackendCmd::RetrySaved { ssid, psk, stale_path } => {
-                                                                        info!(%ssid, "retrying saved network with a new password");
-                                                                        if let Some(path) = stale_path {
-                                                                            secrets.forget_path(&path).await;
-                                                                        }
-                                                                        tokio::spawn(guarded_connect(ctx.clone(), ssid, ConnectKind::RetrySaved(psk)));
-                                                                    }
-                                                                    state::BackendCmd::CancelAttempt(ssid) => {
-                                                                        info!(ssid = %ssid.as_str(), "cancelling stuck attempt after rejected password");
-                                                                        if with_bus_timeout(10, "stuck-activation disposal", async {
-                                                                            client.dispose_stuck_activation(ssid.as_str()).await
-                                                                        })
-                                                                        .await
-                                                                        .unwrap_or(false)
-                                                                        {
-                                                                            tracing::info!(ssid = %ssid.as_str(), "stuck activation cancelled");
-                                                                        }
-                                                                        settle!();
-                                                                    }
-                                state::BackendCmd::CreateHotspot { ssid, psk } => {
-                                                        info!(ssid = %ssid.as_str(), "hotspot requested");
-                                                        if hotspot_busy.swap(true, Ordering::Relaxed) {
-                                                            tracing::info!("hotspot already changing state; dropping duplicate start");
-                                                        } else if client.hotspot_is_up().await {
-                                                            tracing::info!("hotspot already active; dropping duplicate start");
-                                                            hotspot_busy.store(false, Ordering::Relaxed);
-                                                            refresher.request(nm_client::signals::Cmd::Refresh);
-                                                        } else {
-                                                                            client
-                                                                                .set_hotspot_expected_ssid(Some(ssid.to_string()))
-                                                                                .await;
-                                                                            let prev = with_bus_timeout(8, "previous-connection snapshot", async {
-                                                                                let snap = client.active_wifi_snapshot().await;
-                                                                                let dev = client.wifi_device_path().await.ok().flatten();
-                                                                                match (snap, dev) {
-                                                                                    (Some((p, s)), Some(d)) => {
-                                                                                        Some(nm_client::hotspot::HotspotPrev {
-                                                                                            profile: p,
-                                                                                            ssid: s,
-                                                                                            device: d,
-                                                                                        })
-                                                                                    }
-                                                                                    _ => None,
-                                                                                }
-                                                                            })
-                                                                            .await
-                                                                            .flatten();
-                                                                            *hotspot_prev.lock().await = prev;
-                let task = tokio::spawn({
-                                                                        let client = client.clone();
-                                                                        let refresher = refresher.clone();
-                                                                        let hotspot_expected = hotspot_expected.clone();
-                                                                        let hotspot_busy = hotspot_busy.clone();
-                                                                        let hotspot_prev = hotspot_prev.clone();
-                                                                        let model_feed = model_feed.clone();
-                                                                        let scan_frozen = scan_frozen.clone();
-                                                                        let watch_tx = watch_tx.clone();
-                                                                        let watch_rx = watch_rx.clone();
-                                                                        async move {
-                                                                                    scan_frozen.store(true, Ordering::Relaxed);
-                                                                                    let outcome = with_bus_timeout(30, "hotspot creation", async {
-                                                                                        client.create_hotspot_with(ssid.as_str(), psk.as_str()).await
-                                                                                    })
-                                                                                    .await;
-                                                                                    let mut confirm = false;
-                                                                                    match outcome {
-                                                                                        Some(Ok(started)) => {
-        confirm = true;
-                                                                                    *hotspot_prev.lock().await = started.prev.clone();
-                                                                                    hotspot_expected.store(true, Ordering::Relaxed);
-                                                                                            {
-                                                                                                let base = watch_tx.borrow().clone();
-                                                                                                let mut m = (*base).clone();
-        m.hotspot = Some(state::HotspotInfo {
-                                                                                        ssid: started.ssid.clone().into(),
-                                                                                        psk: Some(state::Secret::from(started.psk.clone())),
-                                                                                        active: true,
-                                                                                        shared_radio: started.shared_radio,
-                                                                                    });
-                                                                                                m.aps = m.aps.iter().filter(|ap| ap.ssid.as_str() != started.ssid.as_str()).cloned().collect();
-                                                                                                if **watch_tx.borrow() != m {
-                                                                                                    let _ = watch_tx.send(Arc::new(m));
-                                                                                                }
-                                                                                            }
-                                                                                            if started.shared_radio {
-                                                                                                tracing::info!(
-                                                                                                    ssid = %started.ssid,
-                                                                                                    "hotspot shares the radio; station link will drop"
-                                                                                                );
-                                                                                            }                                                                    let client = client.clone();
-                                                                                            let refresher = refresher.clone();
-                                                                                            let hotspot_expected = hotspot_expected.clone();
-                                                                                            let model_feed = model_feed.clone();
-                                                                                            tokio::spawn(async move {
-                                                                                                tokio::time::sleep(std::time::Duration::from_secs(25)).await;
-                                                                                                if !hotspot_expected.load(Ordering::Relaxed) {
-                                                                                                    return;
-                                                                                                }
-                                                                                                let active = client
-                                                                                                    .refresh_model()
-                                                                                                    .await
-                                                                                                    .map(|m| {
-                                                                                                        m.hotspot.as_ref().map(|h| h.active).unwrap_or(false)
-                                                                                                    })
-                                                                                                    .unwrap_or(false);
-                                                                                                if active {
-                                                                                                    return;
-                                                                                                }
-                                                                                                tracing::warn!("hotspot never activated; stopping it");
-                                                                                                let _ = client.stop_hotspot().await;
-                                                                                                hotspot_expected.store(false, Ordering::Relaxed);
-                                                                                                client.set_hotspot_expected_ssid(None).await;
-                                                                                                let _ = model_feed.try_send(state::UiEvent::BackendError(
-                                                                                                    "Hotspot started but never became active".into(),
-                                                                                                ));
-                                                                                                refresher.request(nm_client::signals::Cmd::Refresh);
-                                                                                            });
-                                                                                        }
-                                                                                        Some(Err(e)) => {
-                                                                                            let msg = e.to_string();
-                                                                                            tracing::warn!("create_hotspot failed: {msg}");
-                                                                                            let prev = hotspot_prev.lock().await.clone();
-                                                                                            let restored = match prev {
-                                                                                                Some(ref p) => restore_hotspot_prev(&client, p).await,
-                                                                                                None => true,
-                                                                                            };
-                                        if restored {
-                                                                                        hotspot_prev.lock().await.take();
-                                                                                        let _ = model_feed.try_send(state::UiEvent::BackendError(
-                                                                                            msg,
-                                                                                        ));
-                                                                                    } else {
-                                                                                        let ssid = prev.map(|p| p.ssid).unwrap_or_default();
-                                                                                        let _ = model_feed.try_send(state::UiEvent::BackendError(
-                                                                                            format!("Hotspot failed ({msg}); couldn't restore {ssid}"),
-                                                                                        ));
-                                                                                    }
-                                                                                            client.set_hotspot_expected_ssid(None).await;
-                                                                                        }
-                                                                                        None => {
-                                                                                            tracing::warn!("hotspot creation timed out");
-                                                                                            let prev = hotspot_prev.lock().await.clone();
-                                                                                            let restored = match prev {
-                                                                                                Some(ref p) => restore_hotspot_prev(&client, p).await,
-                                                                                                None => true,
-                                                                                            };
-                                                                                            if restored {
-                                                                                                hotspot_prev.lock().await.take();
-                                                                                            }
-                                                                                            client.set_hotspot_expected_ssid(None).await;
-                                                                                            let _ = model_feed.try_send(state::UiEvent::BackendError(
-                                                                                                "Hotspot start timed out".into(),
-                                                                                            ));
-                                                                                        }
-                                                                                    }
-                                                                                    scan_frozen.store(false, Ordering::Relaxed);
-                                                                                    hotspot_busy.store(false, Ordering::Relaxed);
-                                                                                    if confirm {
-                                                                                        for _ in 0..5 {
-                                                                                            refresher.request(nm_client::signals::Cmd::Refresh);
-                                                                                            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
-                                                                                            if watch_rx
-                                                                                                .borrow()
-                                                                                                .hotspot
-                                                                                                .as_ref()
-                                                                                                .map(|h| h.active)
-                                                                                                .unwrap_or(false)
-                                                                                            {
+                                                                                            _ = &mut shutdown => {
+                                                                                                info!("shutdown signal received");
                                                                                                 break;
                                                                                             }
+                                                                                            ev = tray_ev_rx.recv() => {
+                                                                                                let cmd = match ev {
+                                                                                                    Ok(cmd) => cmd,
+                                                                                                    Err(_) => break,
+                                                                                                };
+                                                                                                match cmd {
+        state::BackendCmd::Rescan => {
+            let client = client.clone();
+            let scan_frozen = scan_frozen.clone();
+            let last_scan_done = last_scan_done.clone();
+            let refresher = refresher.clone();
+            tokio::spawn(async move {
+                let frozen = scan_frozen.load(Ordering::Relaxed);
+                let fresh = last_scan_done
+                    .lock()
+                    .await
+                    .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(30));
+                let hotspot_up = !frozen && !fresh && client.hotspot_is_up().await;
+                let scan_recent = client.scan_completed_recently(30).await;
+                if !frozen && !fresh && !hotspot_up && !scan_recent {
+                    let mut scanned =
+                        connect_flow::with_bus_timeout(20, "manual scan", connect_flow::scan_once_now(&client))
+                            .await
+                            .is_some_and(|ok| ok);
+                    if !scanned {
+                        tracing::info!("scan not accepted; retrying after the NM scan window");
+                        tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+                        if !client.scan_completed_recently(30).await {
+                            scanned = connect_flow::with_bus_timeout(
+                                20,
+                                "manual scan retry",
+                                connect_flow::scan_once_now(&client),
+                            )
+                            .await
+                            .is_some_and(|ok| ok);
+                        }
+                    }
+                    if scanned {
+                        *last_scan_done.lock().await = Some(std::time::Instant::now());
+                    } else {
+                        tracing::info!("manual scan did not run");
+                    }
+                } else {
+                    refresher.request(nm_client::signals::Cmd::Scan);
+                }
+                refresher.request(nm_client::signals::Cmd::Refresh);
+            });
+        }
+                                                                                                    state::BackendCmd::Refresh => {
+                                                                                                        refresher.request(nm_client::signals::Cmd::Refresh);
+                                                                                                    }
+        state::BackendCmd::SetWifi(on) => {
+            info!(on, "Wi-Fi toggle requested");
+            if radio_busy.swap(true, Ordering::Relaxed) {
+                tracing::info!("radio already changing state; dropping duplicate toggle");
+            } else {
+                let client = client.clone();
+                let radio_busy = radio_busy.clone();
+                let refresher = refresher.clone();
+                tokio::spawn(async move {
+                    if let Some(Err(e)) = connect_flow::with_bus_timeout(10, "Wi-Fi toggle", async {
+                        client.set_wireless_enabled(on).await
+                    })
+                    .await
+                    {
+                        tracing::warn!("set_wireless_enabled failed: {e:#}");
+                    }
+                    radio_busy.store(false, Ordering::Relaxed);
+                    refresher.request(nm_client::signals::Cmd::Refresh);
+                });
+            }
+        }
+        state::BackendCmd::SetAirplane(on) => {
+            info!(on, "airplane mode requested");
+            if radio_busy.swap(true, Ordering::Relaxed) {
+                tracing::info!("radio already changing state; dropping duplicate toggle");
+            } else {
+                let client = client.clone();
+                let radio_busy = radio_busy.clone();
+                let refresher = refresher.clone();
+                tokio::spawn(async move {
+                    if let Some(Err(e)) = connect_flow::with_bus_timeout(10, "airplane toggle", async {
+                        client.set_airplane_mode(on).await
+                    })
+                    .await
+                    {
+                        tracing::warn!("set_airplane_mode failed: {e:#}");
+                    }
+                    radio_busy.store(false, Ordering::Relaxed);
+                    refresher.request(nm_client::signals::Cmd::Refresh);
+                });
+            }
+        }
+                                                                                                    state::BackendCmd::ConnectOpen(ssid) => {
+                                                                                                        info!(ssid = %ssid.as_str(), "connect requested (open)");
+                                                                                                        *last_manual_disconnect.lock().await = Some(std::time::Instant::now());
+                                                                                                        tokio::spawn(connect_flow::guarded_connect(ctx.clone(), ssid, connect_flow::ConnectKind::Open));
+                                                                                                    }
+                                                                                                    state::BackendCmd::ConnectSaved(ssid) => {
+                                                                                                        info!(ssid = %ssid.as_str(), "connect requested (saved profile)");
+                                                                                                        *last_manual_disconnect.lock().await = Some(std::time::Instant::now());
+                                                                                                        tokio::spawn(connect_flow::guarded_connect(ctx.clone(), ssid, connect_flow::ConnectKind::Saved));
+                                                                                                    }
+                                                                                                    state::BackendCmd::AutoConnectSaved(ssid) => {
+                                                                                                        info!(ssid = %ssid.as_str(), "auto-connect requested (saved profile)");
+                                                                                                        tokio::spawn(connect_flow::guarded_connect(ctx.clone(), ssid, connect_flow::ConnectKind::Saved));
+                                                                                                    }
+                                                                                                    state::BackendCmd::ConnectSecure { ssid, psk } => {
+                                                                                                        info!(ssid = %ssid.as_str(), "connect requested (inline password)");
+                                                                                                        *last_manual_disconnect.lock().await = Some(std::time::Instant::now());
+                                                                                                        tokio::spawn(connect_flow::guarded_connect(ctx.clone(), ssid, connect_flow::ConnectKind::Secure(psk)));
+                                                                                                    }
+                                                                                                    state::BackendCmd::ConnectEnterprise { ssid, identity, password, options } => {
+                                                                                                        info!(ssid = %ssid.as_str(), "connect requested (enterprise)");
+                                                                                                        *last_manual_disconnect.lock().await = Some(std::time::Instant::now());
+                                                                                                        tokio::spawn(connect_flow::guarded_connect(ctx.clone(), ssid, connect_flow::ConnectKind::Enterprise { identity, password, options }));
+                                                                                                    }
+                                                                                                    state::BackendCmd::ProvideEnterpriseSecret { ssid, path, identity, password, options } => {
+                                                                                                        info!(%ssid, %path, "enterprise secret provided");
+                                                                                                        if let Err(e) = nm_client::connect::validate_eap_password(password.as_str()) {
+                                                                                                            tracing::warn!("rejected invalid enterprise password for {path}: {e:#}");
+                                                                                                        } else if secrets.provide(&path, crate::secret_agent::SETTING_802_1X, password.clone()).await {
+                                                                                                            tracing::info!(%ssid, "live enterprise secret request answered");
+                                                                                                        } else {
+                                                                                                            tracing::info!(%ssid, "no pending enterprise request; activating profile");
+                                                                                                            tokio::spawn(connect_flow::guarded_connect(ctx.clone(), ssid, connect_flow::ConnectKind::Enterprise { identity, password, options }));
+                                                                                                        }
+                                                                                                        settle!();
+                                                                                                    }
+        state::BackendCmd::DisconnectActive => {
+            info!("disconnect requested");
+            *last_manual_disconnect.lock().await = Some(std::time::Instant::now());
+            let client = client.clone();
+            let refresher = refresher.clone();
+            tokio::spawn(async move {
+                if let Some(Err(e)) = connect_flow::with_bus_timeout(10, "disconnect", async {
+                    client.disconnect_active().await
+                })
+                .await
+                {
+                    tracing::warn!("disconnect failed: {e:#}");
+                }
+                refresher.request(nm_client::signals::Cmd::Refresh);
+            });
+        }
+        state::BackendCmd::ActivateVpn(id) => {
+            info!(id, "vpn activate requested");
+            let client = client.clone();
+            let model_feed = model_feed.clone();
+            let refresher = refresher.clone();
+            tokio::spawn(async move {
+                let failed = match connect_flow::with_bus_timeout(15, "vpn activate", async {
+                    client.activate_vpn(&id).await
+                })
+                .await
+                {
+                    Some(Ok(())) => false,
+                    Some(Err(e)) => {
+                        tracing::warn!("activate vpn {id} failed: {e:#}");
+                        true
+                    }
+                    None => true,
+                };
+                if failed {
+                    let _ = model_feed.try_send(state::UiEvent::VpnError {
+                        id: id.clone(),
+                        message: "Couldn't start VPN".into(),
+                    });
+                }
+                refresher.request(nm_client::signals::Cmd::Refresh);
+            });
+        }
+        state::BackendCmd::DeactivateVpn(id) => {
+            info!(id, "vpn deactivate requested");
+            let client = client.clone();
+            let model_feed = model_feed.clone();
+            let refresher = refresher.clone();
+            tokio::spawn(async move {
+                let failed = match connect_flow::with_bus_timeout(15, "vpn deactivate", async {
+                    client.deactivate_vpn(&id).await
+                })
+                .await
+                {
+                    Some(Ok(())) => false,
+                    Some(Err(e)) => {
+                        tracing::warn!("deactivate vpn {id} failed: {e:#}");
+                        true
+                    }
+                    None => true,
+                };
+                if failed {
+                    let _ = model_feed.try_send(state::UiEvent::VpnError {
+                        id: id.clone(),
+                        message: "Couldn't stop VPN".into(),
+                    });
+                }
+                refresher.request(nm_client::signals::Cmd::Refresh);
+            });
+        }
+                                                                                                    state::BackendCmd::ProvideSecret { ssid, path, psk } => {
+                                                                                                        info!(%ssid, %path, "retry password provided");
+                                                                                                        if let Err(e) = nm_client::connect::validate_psk(psk.as_str()) {
+                                                                                                            tracing::warn!("rejected invalid retry password for {path}: {e:#}");
+                                                                                                        } else if secrets.provide(&path, crate::secret_agent::SETTING_WIRELESS_SECURITY, psk.clone()).await {
+                                                                                                            tracing::info!(%ssid, "live secret request answered");
+                                                                                                        } else {
+                                                                                                            tracing::info!(%ssid, "no pending secret request; retrying profile");
+                                                                                                            tokio::spawn(connect_flow::guarded_connect(ctx.clone(), ssid, connect_flow::ConnectKind::RetrySaved(psk)));
+                                                                                                        }
+                                                                                                        settle!();
+                                                                                                    }
+                                                                                                    state::BackendCmd::RetrySaved { ssid, psk, stale_path } => {
+                                                                                                        info!(%ssid, "retrying saved network with a new password");
+                                        *last_manual_disconnect.lock().await = Some(std::time::Instant::now());
+                                                                                                        if let Some(path) = stale_path {
+                                                                                                            secrets.forget_path(&path).await;
+                                                                                                        }
+                                                                                                        tokio::spawn(connect_flow::guarded_connect(ctx.clone(), ssid, connect_flow::ConnectKind::RetrySaved(psk)));
+                                                                                                    }
+        state::BackendCmd::CancelAttempt(ssid) => {
+            info!(ssid = %ssid.as_str(), "cancelling stuck attempt");
+            let client = client.clone();
+            let refresher = refresher.clone();
+            tokio::spawn(async move {
+                if connect_flow::with_bus_timeout(10, "stuck-activation disposal", async {
+                    client.dispose_stuck_activation(ssid.as_str()).await
+                })
+                .await
+                .unwrap_or(false)
+                {
+                    tracing::info!(ssid = %ssid.as_str(), "stuck activation cancelled");
+                }
+                refresher.request(nm_client::signals::Cmd::Refresh);
+            });
+        }
+                                                                state::BackendCmd::CreateHotspot { ssid, psk } => {
+                                                                                        info!(ssid = %ssid.as_str(), "hotspot requested");
+                                                                                        if hotspot_busy.swap(true, Ordering::Relaxed) {
+                                                                                            tracing::info!("hotspot already changing state; dropping duplicate start");
+                                                                                            let _ = model_feed.try_send(state::UiEvent::HotspotSettled);
+                                                                                        } else if connect_flow::with_bus_timeout(8, "hotspot state lookup", client.hotspot_is_up()).await.unwrap_or(false) {
+                                                                                            tracing::info!("hotspot already active; dropping duplicate start");
+                                                                                            hotspot_busy.store(false, Ordering::Relaxed);
+                                                                                            let _ = model_feed.try_send(state::UiEvent::HotspotSettled);
+                                                                                            refresher.request(nm_client::signals::Cmd::Refresh);
+                                                                                        } else {
+                                                                                                                                                                                                        {
+                                                                                                                    let base = watch_tx.borrow().clone();
+                                                                                                                    let mut m = (*base).clone();
+                                                                                                                    match m.hotspot.as_mut() {
+                                                                                                                        Some(hs) => hs.pending = 1,
+                                                                                                                        None => {
+                                                                                                                            m.hotspot = Some(state::HotspotInfo {
+                                                                                                                                secured: true,
+                                                                                                                                ssid: ssid.clone(),
+                                                                                                                                psk: Some(psk.clone()),
+                                                                                                                                active: false,
+                                                                                                                                shared_radio: false,
+                                                                                                                                pending: 1,
+                                                                                                                            });
+                                                                                                                        }
+                                                                                                                    }
+                                                                                                                    if **watch_tx.borrow() != m {
+                                                                                                                        let _ = watch_tx.send(Arc::new(m));
+                                                                                                                    }
+                                                                                                                }
+                client.set_hotspot_expected_ssid(Some(ssid.to_string())).await;
+                                                let task = tokio::spawn({
+                                                                                                        let client = client.clone();
+                                                                                                        let refresher = refresher.clone();
+                                                                                                        let hotspot_expected = hotspot_expected.clone();
+                                                                                                        let hotspot_busy = hotspot_busy.clone();
+                                                                                                        let popup_visible = popup_visible.clone();
+                                                                                                        let hotspot_epoch = hotspot_epoch.clone();
+                                                                                                        let hotspot_prev = hotspot_prev.clone();
+                                                                                                        let model_feed = model_feed.clone();
+                                                                                                        let scan_frozen = scan_frozen.clone();
+                                                                                                        let watch_tx = watch_tx.clone();
+                                                                                                        let watch_rx = watch_rx.clone();
+                                                                                                        async move {
+                                                                                                                    scan_frozen.store(true, Ordering::Relaxed);
+                                                                                                            let prev = connect_flow::with_bus_timeout(8, "previous-connection snapshot", async {
+                                                                                                                let snap = client.active_wifi_snapshot().await;
+                                                                                                                match snap {
+                                                                                                                    Some((p, s, _d)) => {
+                                                                                                                        Some(nm_client::hotspot::HotspotPrev {
+                                                                                                                            profile: p,
+                                                                                                                            ssid: s,
+                                                                                                                        })
+                                                                                                                    }
+                                                                                                                    _ => None,
+                                                                                                                }
+                                                                                                            })
+                                                                                                            .await
+                                                                                                            .flatten();
+                                                                                                            *hotspot_prev.lock().await = prev;
+                                                                                                                    let outcome = connect_flow::with_bus_timeout(45, "hotspot creation", async {
+                                                                                                                        client.create_hotspot_with(ssid.as_str(), psk.as_str()).await
+                                                                                                                    })
+                                                                                                                    .await;
+                                                                                                                    let mut confirm = false;
+                                                                                                                    match outcome {
+                                                                                                                        Some(Ok(started)) => {
+                                        confirm = true;
+                                                                                                                    if started.prev.is_some() { *hotspot_prev.lock().await = started.prev.clone(); }
+                                                                                                                    hotspot_expected.store(true, Ordering::Relaxed);
+                                                                                                                            {
+                                                                                                                                let base = watch_tx.borrow().clone();
+                                                                                                                                let mut m = (*base).clone();
+                                        m.hotspot = Some(state::HotspotInfo {
+                                                                                                                        secured: true,
+                                                                                                                        ssid: started.ssid.clone().into(),
+                                                                                                                        psk: Some(started.psk.clone()),
+                                                                                                                        active: true,
+                                                                                                                        shared_radio: started.shared_radio,
+                                                pending: 0,
+                                                                                                                    });
+                                                                                                                                m.aps = m.aps.iter().filter(|ap| ap.ssid.as_str() != started.ssid.as_str()).cloned().collect();
+                                                                                                                                if **watch_tx.borrow() != m {
+                                                                                                                                    let _ = watch_tx.send(Arc::new(m));
+                                                                                                                                }
+                                                                                                                            }
+                                                                                                                            if started.shared_radio {
+                                                                                                                                tracing::info!(
+                                                                                                                                    ssid = %started.ssid,
+                                                                                                                                    "hotspot shares the radio; station link will drop"
+                                                                                                                                );
+                                                                                                                            }                                                                    let client = client.clone();
+                                                                                                                            let refresher = refresher.clone();
+                                                                                                                            let hotspot_expected = hotspot_expected.clone();
+                                                                                                                            let model_feed = model_feed.clone();
+                                                                                                                            let hotspot_epoch = hotspot_epoch.clone();
+                                                                                                                            let popup_visible = popup_visible.clone();
+                                                                                                                            let epoch = hotspot_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+                                                                                                                            tokio::spawn(async move {
+                                                                                                                                tokio::time::sleep(std::time::Duration::from_secs(25)).await;
+                                                                                                                                if hotspot_epoch.load(Ordering::Relaxed) != epoch { return; }
+                                                                                                                                if !hotspot_expected.load(Ordering::Relaxed) {
+                                                                                                                                    return;
+                                                                                                                                }
+                                                                                                                                let active = client
+                                                                                                                                    .refresh_model()
+                                                                                                                                    .await
+                                                                                                                                    .map(|m| {
+                                                                                                                                        m.hotspot.as_ref().map(|h| h.active).unwrap_or(false)
+                                                                                                                                    })
+                                                                                                                                    .unwrap_or(false);
+                                                                                                                                if active {
+                                                                                                                                    return;
+                                                                                                                                }
+                                                                                                                                tracing::warn!("hotspot never activated; stopping it");
+                                                                                                                                let _ = client.stop_hotspot().await;
+                                                                                                                                hotspot_expected.store(false, Ordering::Relaxed);
+                                                                                                                                client.set_hotspot_expected_ssid(None).await;
+                                                                                                                                let _ = model_feed.try_send(state::UiEvent::BackendError(
+                                                                                                                                    "Hotspot started but never became active".into(),
+                                                                                                                                ));
+                                                                                                                                    hotspot_failed_notify(&popup_visible, "Hotspot started but never became active");
+                                                                                                                                refresher.request(nm_client::signals::Cmd::Refresh);
+                                                                                                                            });
+                                                                                                                        }
+                                                                                                                        Some(Err(e)) => {
+                                                                                                                            let msg = e.to_string();
+                                                                                                                            tracing::warn!("create_hotspot failed: {msg}");
+                                                                                                                            {
+                                                                                                                                let base = watch_tx.borrow().clone();
+                                                                                                                                let mut m = (*base).clone();
+                                                                                                                                if let Some(hs) = m.hotspot.as_mut() {
+                                                                                                                                    hs.pending = 0;
+                                                                                                                                }
+                                                                                                                                if **watch_tx.borrow() != m {
+                                                                                                                                    let _ = watch_tx.send(Arc::new(m));
+                                                                                                                                }
+                                                                                                                            }
+                                                                                                                            hotspot_failed_notify(&popup_visible, &msg);
+                                                                                                                            let prev = hotspot_prev.lock().await.clone();
+                                                                                                                            let restored = match prev {
+                                                                                                                                Some(ref p) => connect_flow::restore_hotspot_prev(&client, p).await,
+                                                                                                                                None => true,
+                                                                                                                            };
+                                                                        if restored {
+                                                                                                                        hotspot_prev.lock().await.take();
+                                                                                                                        let _ = model_feed.try_send(state::UiEvent::BackendError(
+                                                                                                                            msg,
+                                                                                                                        ));
+                                                                                                                    } else {
+                                                                                                                        let ssid = prev.map(|p| p.ssid).unwrap_or_default();
+                                                                                                                        let _ = model_feed.try_send(state::UiEvent::BackendError(
+                                                                                                                            format!("Hotspot failed ({msg}); couldn't restore {ssid}"),
+                                                                                                                        ));
+                                                                                                                    }
+                                                                                                                            client.set_hotspot_expected_ssid(None).await;
+                                                                                                                        }
+                                                                                                                        None => {
+                                                                                                                            tracing::warn!("hotspot creation timed out");
+                                                                                                                            {
+                                                                                                                                let base = watch_tx.borrow().clone();
+                                                                                                                                let mut m = (*base).clone();
+                                                                                                                                if let Some(hs) = m.hotspot.as_mut() {
+                                                                                                                                    hs.pending = 0;
+                                                                                                                                }
+                                                                                                                                if **watch_tx.borrow() != m {
+                                                                                                                                    let _ = watch_tx.send(Arc::new(m));
+                                                                                                                                }
+                                                                                                                            }
+                                                                                                                            hotspot_failed_notify(&popup_visible, "Hotspot start timed out");
+                                                                                                                            let prev = hotspot_prev.lock().await.clone();
+                                                                                                                            let restored = match prev {
+                                                                                                                                Some(ref p) => connect_flow::restore_hotspot_prev(&client, p).await,
+                                                                                                                                None => true,
+                                                                                                                            };
+                                                                                                                            if restored {
+                                                                                                                                hotspot_prev.lock().await.take();
+                                                                                                                            }
+                                                                                                                            client.set_hotspot_expected_ssid(None).await;
+                                                                                                                            let _ = model_feed.try_send(state::UiEvent::BackendError(
+                                                                                                                                "Hotspot start timed out".into(),
+                                                                                                                            ));
+                                                                                                                        }
+                                                                                                                    }
+                                                                                                                    scan_frozen.store(false, Ordering::Relaxed);
+                                                                                                                    hotspot_busy.store(false, Ordering::Relaxed);
+                                                                                                                    if confirm {
+                                                                                                                        for _ in 0..5 {
+                                                                                                                            refresher.request(nm_client::signals::Cmd::Refresh);
+                                                                                                                            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                                                                                                                            if watch_rx
+                                                                                                                                .borrow()
+                                                                                                                                .hotspot
+                                                                                                                                .as_ref()
+                                                                                                                                .map(|h| h.active)
+                                                                                                                                .unwrap_or(false)
+                                                                                                                            {
+                                                                                                                                break;
+                                                                                                                            }
+                                                                                                                        }
+                                                                                                                    }
+                                                                                                                }
+                                                                                                            });
+                                                                                                            *hotspot_task.lock().await = Some(task);
+                                                                                                        }
+                                                                                                        settle!();
+                                                                                                    }
+                                                        state::BackendCmd::StopHotspot => {
+                                                                                info!("hotspot stop requested");
+                                                                                hotspot_expected.store(false, Ordering::Relaxed);
+                                                                                hotspot_epoch.fetch_add(1, Ordering::Relaxed);
+                                {
+                                    let base = watch_tx.borrow().clone();
+                                    let mut m = (*base).clone();
+                                    if let Some(hs) = m.hotspot.as_mut() {
+                                        hs.pending = 2;
+                                    }
+                                    if **watch_tx.borrow() != m {
+                                        let _ = watch_tx.send(Arc::new(m));
+                                    }
+                                }
+                client.set_hotspot_expected_ssid(None).await;
+                                scan_frozen.store(false, Ordering::Relaxed);
+                                                                                                        let preempted = hotspot_task
+                                                                                                            .lock()
+                                                                                                            .await
+                                                                                                            .take()
+                                                                                                            .map(|h| h.abort())
+                                                                                                            .is_some();
+                                                                                                        if preempted {
+                                                                                                            let _ = model_feed.try_send(state::UiEvent::HotspotSettled);
+                                                                                                        }
+                                                                                                        if !preempted && hotspot_busy.swap(true, Ordering::Relaxed) {
+                                                                                                            tracing::info!("hotspot stop already running; dropping duplicate");
+                                                                                                        } else {
+        let client = client.clone();
+        let watch_tx = watch_tx.clone();
+        let hotspot_prev = hotspot_prev.clone();
+        let model_feed = model_feed.clone();
+        let popup_visible = popup_visible.clone();
+        let hotspot_busy = hotspot_busy.clone();
+        let refresher = refresher.clone();
+        tokio::spawn(async move {
+                                                                                                            match connect_flow::with_bus_timeout(15, "hotspot stop", async {
+                                                                                                                client.stop_hotspot().await
+                                                                                                            })
+                                                                                                            .await
+                                                                                                            {
+                                                                        Some(Ok(())) => {
+                                                                                                            {
+                                                                                                                let base = watch_tx.borrow().clone();
+                                                                                                                let mut m = (*base).clone();
+                                                                                                                if let Some(hs) = m.hotspot.as_mut() {
+                                                                                                                    hs.active = false;
+                                                                                                        hs.pending = 0;
+                                                                                                                }
+                                                                                                                if **watch_tx.borrow() != m {
+                                                                                                                    let _ = watch_tx.send(Arc::new(m));
+                                                                                                                }
+                                                                                                            }
+                                                                                                            if let Some(prev) = hotspot_prev.lock().await.take()
+                                                                                                                && !connect_flow::restore_hotspot_prev(&client, &prev).await
+                                                                                                            {
+                                                                                                                let _ = model_feed.try_send(state::UiEvent::BackendError(
+                                                                                                                    format!("Hotspot off — couldn't restore {}. Tap to reconnect.", prev.ssid),
+                                                                                                                ));
+                                                                                                            }
+                                                                                                        }
+                                                                                                                Some(Err(e)) => {
+                                                                                                                    let msg = e.to_string();
+                                                                                                                    tracing::warn!("stop_hotspot failed: {msg}");
+                                                                                                                    {
+                                                                                                                        let base = watch_tx.borrow().clone();
+                                                                                                                        let mut m = (*base).clone();
+                                                                                                                        if let Some(hs) = m.hotspot.as_mut() {
+                                                                                                                            hs.pending = 0;
+                                                                                                                        }
+                                                                                                                        if **watch_tx.borrow() != m {
+                                                                                                                            let _ = watch_tx.send(Arc::new(m));
+                                                                                                                        }
+                                                                                                                    }
+                                                                                                                    hotspot_failed_notify(&popup_visible, &format!("Couldn't stop hotspot: {msg}"));
+                                                                        let _ = model_feed.try_send(state::UiEvent::BackendError(
+                                                                                                                format!("Couldn't stop hotspot: {msg}"),
+                                                                                                            ));
+                                                                                                                }
+                                                                                                                None => {
+                                                                                                                                                                                                                {
+                                                                                                                        let base = watch_tx.borrow().clone();
+                                                                                                                        let mut m = (*base).clone();
+                                                                                                                        if let Some(hs) = m.hotspot.as_mut() {
+                                                                                                                            hs.pending = 0;
+                                                                                                                        }
+                                                                                                                        if **watch_tx.borrow() != m {
+                                                                                                                            let _ = watch_tx.send(Arc::new(m));
+                                                                                                                        }
+                                                                                                                    }
+                                                                                                                    hotspot_failed_notify(&popup_visible, "Hotspot stop timed out");
+                        let _ = model_feed.try_send(state::UiEvent::BackendError(
+                                                                                                                        "Hotspot stop timed out".into(),
+                                                                                                                    ));
+                                                                                                                }
+                                                                                                            }
+                                                                                                            hotspot_busy.store(false, Ordering::Relaxed);
+        refresher.request(nm_client::signals::Cmd::Refresh);
+        });
+                                                                                                        }
+                                                                                                        settle!();
+                                                                                                    }
+                                                                                                    state::BackendCmd::Forget(ssid) => {
+        let client = client.clone();
+        let secrets = secrets.clone();
+        let model_feed = model_feed.clone();
+        let refresher = refresher.clone();
+        tokio::spawn(async move {
+                                                                                                        info!(ssid = %ssid.as_str(), "forget saved network requested");
+                                                                                                        let paths = connect_flow::with_bus_timeout(10, "active-path lookup", async {
+                                                                                                            client.active_paths_for_ssid(ssid.as_str()).await
+                                                                                                        })
+                                                                                                        .await
+                                                                                                        .unwrap_or_default();
+                                                                                                        for path in &paths {
+                                                                                                            secrets.forget_path(&path.to_string()).await;
+                                                                                                            let _ = connect_flow::with_bus_timeout(10, "forget deactivate", async {
+                                                                                                                client.nm.deactivate_connection(path).await
+                                                                                                            })
+                                                                                                            .await;
+                                                                                                        }
+                                                                                                        let nostuck = connect_flow::with_bus_timeout(10, "stuck-activation disposal", async {
+                                                                                                            client.dispose_stuck_activation(ssid.as_str()).await
+                                                                                                        })
+                                                                                                        .await
+                                                                                                        .unwrap_or(false);
+                                                                                                        if nostuck {
+                                                                                                            tracing::info!(ssid = %ssid.as_str(), "cancelled a stuck activation for the forgotten network");
+                                                                                                        }
+                                                                                                        let cleaned = connect_flow::with_bus_timeout(10, "unsaved cleanup", async {
+                                                                                                            client.delete_unsaved_for_ssid(ssid.as_str()).await
+                                                                                                        })
+                                                                                                        .await
+                                                                                                        .unwrap_or(false);
+                                                                                                        match connect_flow::with_bus_timeout(10, "profile deletion", async {
+                                                                                                            client.forget_all_saved(ssid.as_str()).await
+                                                                                                        })
+                                                                                                        .await
+                                                                                                        {
+                                                                                                            Some(Ok(removed)) => tracing::info!(
+                                                                                                                ssid = %ssid.as_str(),
+                                                                                                                removed,
+                                                                                                                "saved profiles deleted"
+                                                                                                            ),
+                                                                                                            _ => {
+                                                                                                                let still_saved = connect_flow::with_bus_timeout(10, "saved lookup", async {
+                                                                                                                    nm_client::saved_profile_path(
+                                                                                                                        client.system_conn(),
+                                                                                                                        ssid.as_str(),
+                                                                                                                    )
+                                                                                                                    .await
+                                                                                                                    .ok()
+                                                                                                                    .flatten()
+                                                                                                                    .is_some()
+                                                                                                                })
+                                                                                                                .await
+                                                                                                                .unwrap_or(false);
+                                                                                                                if still_saved {
+                                                                                                                    tracing::warn!(
+                                                                                                                        "forget {ssid} failed: saved profile remains"
+                                                                                                                    );
+                                                                                                                    let _ = model_feed.try_send(state::UiEvent::SsidError {
+                                                                                                                        ssid: ssid.clone(),
+                                                                                                                        message: "Couldn't forget this network".into(),
+                                                                                                                    });
+                                                                                                                } else if cleaned {
+                                                                                                                    tracing::info!(
+                                                                                                                        ssid = %ssid.as_str(),
+                                                                                                                        "leftover unsaved profile removed"
+                                                                                                                    );
+                                                                                                                } else {
+                                                                                                                    tracing::debug!(
+                                                                                                                        ssid = %ssid.as_str(),
+                                                                                                                        "nothing to forget"
+                                                                                                                    );
+                                                                                                                }
+                                                                                                            }
+                                                                                                        }
+                                                                                                        refresher.request(nm_client::signals::Cmd::Refresh);
+        });
+                                                                                                    }
+                                                                                                    state::BackendCmd::ConnectHidden { ssid, psk, identity, enterprise, options } => {
+                                                                                                        info!(ssid = %ssid.as_str(), "hidden network connect requested");
+                                                                                                        *last_manual_disconnect.lock().await = Some(std::time::Instant::now());
+                                                                                                        tokio::spawn(connect_flow::guarded_connect(ctx.clone(), ssid, connect_flow::ConnectKind::Hidden { psk, identity, enterprise, options }));
+                                                                                                    }
+                                                                                                    state::BackendCmd::ExpandRow(ssid) => {
+                                                                                                        info!(ssid = %ssid.as_str(), "expand row requested");
+                                                                                                        let _ = model_feed.try_send(state::UiEvent::ExpandRow(ssid));
+                                                                                                    }
+                                                                                                    state::BackendCmd::OpenHidden { ssid } => {
+                                                                                                        info!(ssid = %ssid.as_str(), "open hidden form requested");
+                                                                                                        let _ = model_feed.try_send(state::UiEvent::OpenHidden { ssid });
+                                                                                                    }
+                                                                                                    state::BackendCmd::RefreshTray => {
+                                                                                                        info!("theme change, re-emitting tray icon");
+                                                                                                        let _ = watch_tx.send(watch_tx.borrow().clone());
+                                                                                                        refresher.request(nm_client::signals::Cmd::Refresh);
+                                                                                                    }
+                                                                                                    state::BackendCmd::PopupVisibility(_) => {}
+                                                                                                    state::BackendCmd::ScanFrozen(frozen) => {
+                                                                                                        scan_frozen.store(frozen, Ordering::Relaxed);
+                                                                                                    }
+                                                                                                    state::BackendCmd::Quit => break,
+                                                                                                }
+                                                                                            }
                                                                                         }
-                                                                                    }
-                                                                                }
-                                                                            });
-                                                                            *hotspot_task.lock().await = Some(task);
-                                                                        }
-                                                                        settle!();
-                                                                    }
-                        state::BackendCmd::StopHotspot => {
-                                                info!("hotspot stop requested");
-                                                hotspot_expected.store(false, Ordering::Relaxed);
-                                                client.set_hotspot_expected_ssid(None).await;
-                                                scan_frozen.store(false, Ordering::Relaxed);
-                                                                        let preempted = hotspot_task
-                                                                            .lock()
-                                                                            .await
-                                                                            .take()
-                                                                            .map(|h| h.abort())
-                                                                            .is_some();
-                                                                        if !preempted && hotspot_busy.swap(true, Ordering::Relaxed) {
-                                                                            tracing::info!("hotspot stop already running; dropping duplicate");
-                                                                        } else {
-                                                                            hotspot_busy.store(true, Ordering::Relaxed);
-                                                                            match with_bus_timeout(15, "hotspot stop", async {
-                                                                                client.stop_hotspot().await
-                                                                            })
-                                                                            .await
-                                                                            {
-                                        Some(Ok(())) => {
-                                                                            {
-                                                                                let base = watch_tx.borrow().clone();
-                                                                                let mut m = (*base).clone();
-                                                                                if let Some(hs) = m.hotspot.as_mut() {
-                                                                                    hs.active = false;
-                                                                                }
-                                                                                if **watch_tx.borrow() != m {
-                                                                                    let _ = watch_tx.send(Arc::new(m));
-                                                                                }
-                                                                            }
-                                                                            if let Some(prev) = hotspot_prev.lock().await.take()
-                                                                                && !restore_hotspot_prev(&client, &prev).await
-                                                                            {
-                                                                                let _ = model_feed.try_send(state::UiEvent::BackendError(
-                                                                                    format!("Hotspot off — couldn't restore {}. Tap to reconnect.", prev.ssid),
-                                                                                ));
-                                                                            }
-                                                                        }
-                                                                                Some(Err(e)) => {
-                                                                                    let msg = e.to_string();
-                                                                                    tracing::warn!("stop_hotspot failed: {msg}");
-                                        let _ = model_feed.try_send(state::UiEvent::BackendError(
-                                                                                format!("Couldn't stop hotspot: {msg}"),
-                                                                            ));
-                                                                                }
-                                                                                None => {
-                                                                                    let _ = model_feed.try_send(state::UiEvent::BackendError(
-                                                                                        "Hotspot stop timed out".into(),
-                                                                                    ));
-                                                                                }
-                                                                            }
-                                                                            hotspot_busy.store(false, Ordering::Relaxed);
-                                                                        }
-                                                                        settle!();
-                                                                    }
-                                                                    state::BackendCmd::Forget(ssid) => {
-                                                                        info!(ssid = %ssid.as_str(), "forget saved network requested");
-                                                                        let paths = with_bus_timeout(10, "active-path lookup", async {
-                                                                            client.active_paths_for_ssid(ssid.as_str()).await
-                                                                        })
-                                                                        .await
-                                                                        .unwrap_or_default();
-                                                                        for path in &paths {
-                                                                            secrets.forget_path(&path.to_string()).await;
-                                                                            let _ = with_bus_timeout(10, "forget deactivate", async {
-                                                                                client.nm.deactivate_connection(path).await
-                                                                            })
-                                                                            .await;
-                                                                        }
-                                                                        let nostuck = with_bus_timeout(10, "stuck-activation disposal", async {
-                                                                            client.dispose_stuck_activation(ssid.as_str()).await
-                                                                        })
-                                                                        .await
-                                                                        .unwrap_or(false);
-                                                                        if nostuck {
-                                                                            tracing::info!(ssid = %ssid.as_str(), "cancelled a stuck activation for the forgotten network");
-                                                                        }
-                                                                        let cleaned = with_bus_timeout(10, "unsaved cleanup", async {
-                                                                            client.delete_unsaved_for_ssid(ssid.as_str()).await
-                                                                        })
-                                                                        .await
-                                                                        .unwrap_or(false);
-                                                                        match with_bus_timeout(10, "profile deletion", async {
-                                                                            client.forget_all_saved(ssid.as_str()).await
-                                                                        })
-                                                                        .await
-                                                                        {
-                                                                            Some(Ok(removed)) => tracing::info!(
-                                                                                ssid = %ssid.as_str(),
-                                                                                removed,
-                                                                                "saved profiles deleted"
-                                                                            ),
-                                                                            _ => {
-                                                                                let still_saved = with_bus_timeout(10, "saved lookup", async {
-                                                                                    nm_client::saved_profile_path(
-                                                                                        client.system_conn(),
-                                                                                        ssid.as_str(),
-                                                                                    )
-                                                                                    .await
-                                                                                    .ok()
-                                                                                    .flatten()
-                                                                                    .is_some()
-                                                                                })
-                                                                                .await
-                                                                                .unwrap_or(false);
-                                                                                if still_saved {
-                                                                                    tracing::warn!(
-                                                                                        "forget {ssid} failed: saved profile remains"
-                                                                                    );
-                                                                                    let _ = model_feed.try_send(state::UiEvent::SsidError {
-                                                                                        ssid: ssid.clone(),
-                                                                                        message: "Couldn't forget this network".into(),
-                                                                                    });
-                                                                                } else if cleaned {
-                                                                                    tracing::info!(
-                                                                                        ssid = %ssid.as_str(),
-                                                                                        "leftover unsaved profile removed"
-                                                                                    );
-                                                                                } else {
-                                                                                    tracing::debug!(
-                                                                                        ssid = %ssid.as_str(),
-                                                                                        "nothing to forget"
-                                                                                    );
-                                                                                }
-                                                                            }
-                                                                        }
-                                                                        settle!();
-                                                                    }
-                                                                    state::BackendCmd::ConnectHidden { ssid, psk, identity, enterprise, options } => {
-                                                                        info!(ssid = %ssid.as_str(), "hidden network connect requested");
-                                                                        tokio::spawn(guarded_connect(ctx.clone(), ssid, ConnectKind::Hidden { psk, identity, enterprise, options }));
-                                                                    }
-                                                                    state::BackendCmd::ExpandRow(ssid) => {
-                                                                        info!(ssid = %ssid.as_str(), "expand row requested");
-                                                                        let _ = model_feed.try_send(state::UiEvent::ExpandRow(ssid));
-                                                                    }
-                                                                    state::BackendCmd::RefreshTray => {
-                                                                        info!("theme change, re-emitting tray icon");
-                                                                        refresher.request(nm_client::signals::Cmd::Refresh);
-                                                                    }
-                                                                    state::BackendCmd::PopupVisibility(_) => {}
-                                                                    state::BackendCmd::Quit => break,
-                                                                }
-                                                            }
-                                                        }
     }
     feed_task.abort();
     tray_bridge.abort();
     let _ = tray_bridge.await;
     popup_manager.abort();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), client.stop_hotspot()).await;
     for handle in signal_watch {
         handle.abort();
     }

@@ -32,33 +32,55 @@ pub(crate) fn vpn_row(vpn: &VpnConnection, h: &UiHandles) -> gtk4::ListBoxRow {
     }
     hbox.append(&name_box);
 
+    if vpn.active {
+        h.vpn_errors.borrow_mut().remove(&vpn.id);
+    }
     let id = vpn.id.clone();
     let active = vpn.active;
     let tx = h.cmd_tx.clone();
+    let h_click = h.clone();
     let btn = gtk4::Button::with_label(if active { "Disconnect" } else { "Connect" });
     btn.add_css_class("flat");
     btn.set_halign(gtk4::Align::End);
     let btn_w = btn.downgrade();
     btn.connect_clicked(move |_| {
-        let cmd = if active {
+        let active_now = h_click
+            .model
+            .borrow()
+            .vpn_connections
+            .iter()
+            .find(|v| v.id == id)
+            .map(|v| v.active)
+            .unwrap_or(active);
+        h_click.vpn_errors.borrow_mut().remove(&id);
+        let cmd = if active_now {
             BackendCmd::DeactivateVpn(id.clone())
         } else {
             BackendCmd::ActivateVpn(id.clone())
         };
         if tx.try_send(cmd).is_err() {
+            tracing::warn!(id, "vpn command dropped; backend channel full");
+            h_click
+                .vpn_errors
+                .borrow_mut()
+                .insert(id.clone(), "Couldn't reach backend; try again".into());
+            super::list::request_rebuild(&h_click);
             return;
         }
         if let Some(btn) = btn_w.upgrade() {
             btn.set_sensitive(false);
+            let btn_w2 = btn.downgrade();
             gtk4::glib::timeout_add_local_once(std::time::Duration::from_secs(10), move || {
-                btn.set_sensitive(true);
+                if let Some(btn) = btn_w2.upgrade() {
+                    btn.set_sensitive(true);
+                }
             });
         }
     });
     hbox.append(&btn);
     vbox.append(&hbox);
 
-    if let Some(err) = h.errors.borrow().get(vpn.id.as_str()) {
+    if let Some(err) = h.vpn_errors.borrow().get(vpn.id.as_str()) {
         let el = gtk4::Label::new(Some(err));
         el.set_halign(gtk4::Align::Start);
         el.add_css_class("error");

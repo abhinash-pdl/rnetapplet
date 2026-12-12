@@ -96,6 +96,7 @@ impl Drop for Secret {
     fn drop(&mut self) {
         let mut bytes = std::mem::take(&mut self.0).into_bytes();
         bytes.fill(0);
+        std::hint::black_box(&bytes);
     }
 }
 
@@ -122,8 +123,10 @@ pub struct VpnConnection {
 pub struct HotspotInfo {
     pub ssid: Ssid,
     pub psk: Option<Secret>,
+    pub secured: bool,
     pub active: bool,
     pub shared_radio: bool,
+    pub pending: u8,
 }
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WiredInfo {
@@ -132,7 +135,7 @@ pub struct WiredInfo {
     pub ipv4: Option<String>,
     pub speed_mbps: Option<u32>,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Model {
     pub aps: Arc<[Ap]>,
     pub active_ssid: Option<Ssid>,
@@ -156,16 +159,37 @@ pub struct Model {
     pub vpn_connections: Arc<[VpnConnection]>,
     pub last_good: Option<Ssid>,
 }
-impl Model {
-    pub fn empty() -> Self {
+impl Default for Model {
+    fn default() -> Self {
         Self {
             aps: Arc::from(Vec::new()),
-            vpn_connections: Arc::from(Vec::new()),
+            active_ssid: None,
+            activating_ssid: None,
+            active_iface: None,
+            active_ipv4: None,
+            active_ipv6: None,
+            active_bssid: None,
+            active_bitrate_kbps: None,
+            active_gateway: None,
+            active_dns: Vec::new(),
+            active_freq_mhz: None,
+            wired: None,
+            hotspot: None,
             wifi_enabled: true,
             networking_enabled: true,
             nm_online: true,
-            ..Default::default()
+            no_internet: false,
+            primary_wired: false,
+            scanning: false,
+            vpn_connections: Arc::from(Vec::new()),
+            last_good: None,
         }
+    }
+}
+
+impl Model {
+    pub fn empty() -> Self {
+        Self::default()
     }
     #[allow(dead_code)]
     pub fn airplane_mode(&self) -> bool {
@@ -236,15 +260,22 @@ impl EnterpriseOptions {
         {
             return Err("Unsupported phase-2 authentication".into());
         }
+        if self.ca_mode > 2 {
+            return Err("Unsupported CA certificate option".into());
+        }
         if self.ca_mode == 2 && self.ca_cert.as_ref().is_none_or(|c| c.is_empty()) {
             return Err("Choose a CA certificate file or pick another option".into());
         }
-        if method == "tls" && (self.client_cert.is_none() || self.private_key.is_none()) {
+        if method == "tls"
+            && (self.client_cert.as_ref().is_none_or(|c| c.is_empty())
+                || self.private_key.as_ref().is_none_or(|c| c.is_empty()))
+        {
             return Err("EAP-TLS needs a client certificate and private key".into());
         }
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn is_tls(&self) -> bool {
         self.method.trim().eq_ignore_ascii_case("tls")
     }
@@ -256,6 +287,7 @@ pub enum BackendCmd {
     Refresh,
     ConnectOpen(Ssid),
     ConnectSaved(Ssid),
+    AutoConnectSaved(Ssid),
     ConnectSecure {
         ssid: Ssid,
         psk: Secret,
@@ -264,7 +296,7 @@ pub enum BackendCmd {
         ssid: Ssid,
         identity: String,
         password: Secret,
-        options: EnterpriseOptions,
+        options: Option<EnterpriseOptions>,
     },
     ProvideSecret {
         ssid: Ssid,
@@ -276,7 +308,7 @@ pub enum BackendCmd {
         path: String,
         identity: String,
         password: Secret,
-        options: EnterpriseOptions,
+        options: Option<EnterpriseOptions>,
     },
 
     RetrySaved {
@@ -300,12 +332,16 @@ pub enum BackendCmd {
         options: EnterpriseOptions,
     },
     ExpandRow(Ssid),
+    OpenHidden {
+        ssid: Ssid,
+    },
     SetWifi(bool),
     RefreshTray,
     DisconnectActive,
     ActivateVpn(String),
     DeactivateVpn(String),
     PopupVisibility(bool),
+    ScanFrozen(bool),
     Quit,
 }
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -313,6 +349,9 @@ pub enum UiEvent {
     Model(Arc<Model>),
     BackendError(String),
     ExpandRow(Ssid),
+    OpenHidden {
+        ssid: Ssid,
+    },
     SsidError {
         ssid: Ssid,
         message: String,
@@ -341,6 +380,7 @@ pub enum UiEvent {
         x: Option<i32>,
         y: Option<i32>,
     },
+    HotspotSettled,
 }
 
 pub fn sort_aps(aps: &mut [Ap]) {
@@ -359,7 +399,8 @@ pub fn format_rate(bps: Option<u64>) -> String {
         None => String::from("…"),
         Some(b) if b < 1024 => format!("{b} B/s"),
         Some(b) if b < 1024 * 1024 => format!("{:.1} KB/s", b as f64 / 1024.0),
-        Some(b) => format!("{:.1} MB/s", b as f64 / 1048576.0),
+        Some(b) if b < 1024 * 1024 * 1024 => format!("{:.1} MB/s", b as f64 / 1048576.0),
+        Some(b) => format!("{:.1} GB/s", b as f64 / 1073741824.0),
     }
 }
 #[cfg(test)]
@@ -386,6 +427,11 @@ mod tests {
         changed.no_internet = true;
         assert_ne!(a, changed);
     }
+    #[test]
+    fn default_model_matches_empty() {
+        assert_eq!(Model::default(), Model::empty());
+    }
+
     #[test]
     fn empty_model_is_online() {
         let m = Model::empty();
@@ -473,5 +519,6 @@ mod tests {
         assert_eq!(format_rate(Some(512)), "512 B/s");
         assert_eq!(format_rate(Some(2048)), "2.0 KB/s");
         assert_eq!(format_rate(Some(3 * 1024 * 1024)), "3.0 MB/s");
+        assert_eq!(format_rate(Some(2 * 1024 * 1024 * 1024)), "2.0 GB/s");
     }
 }

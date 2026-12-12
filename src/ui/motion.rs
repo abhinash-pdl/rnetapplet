@@ -42,6 +42,7 @@ pub(crate) struct SizeAnim {
     cur: Cell<i32>,
     start: Cell<i64>,
     tick: RefCell<Option<TickCallbackId>>,
+    generation: Cell<u64>,
 }
 
 impl SizeAnim {
@@ -54,6 +55,7 @@ impl SizeAnim {
             cur: Cell::new(0),
             start: Cell::new(0),
             tick: RefCell::new(None),
+            generation: Cell::new(0),
         })
     }
 
@@ -63,8 +65,17 @@ impl SizeAnim {
         }
     }
 
+    pub(crate) fn sync(&self, h: i32) {
+        self.stop();
+        self.from.set(h);
+        self.to.set(h);
+        self.cur.set(h);
+    }
+
     pub(crate) fn run(self: &Rc<Self>, to: i32) {
         self.stop();
+        let generation = self.generation.get() + 1;
+        self.generation.set(generation);
         let from = self.cur.get();
         self.from.set(from);
         self.to.set(to);
@@ -87,7 +98,9 @@ impl SizeAnim {
             tracing::trace!(h, p, "popup size");
             (this.apply)(h);
             if p >= 1.0 {
-                this.tick.borrow_mut().take();
+                if this.generation.get() == generation {
+                    this.tick.borrow_mut().take();
+                }
                 ControlFlow::Break
             } else {
                 ControlFlow::Continue

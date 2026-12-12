@@ -33,41 +33,71 @@ struct ActiveSessions {
     users: HashSet<String>,
 }
 
+fn current_uid() -> u32 {
+    unsafe { libc::getuid() }
+}
+
 fn active_vt() -> Option<i32> {
     let active = std::fs::read_to_string("/sys/class/tty/tty0/active").ok()?;
     active.trim().strip_prefix("tty")?.parse::<i32>().ok()
 }
 
 async fn active_sessions() -> Option<ActiveSessions> {
-    let conn = zbus::Connection::system().await.ok()?;
-    let manager = zbus::Proxy::new(
+    let conn = match zbus::Connection::system().await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::debug!("logind unreachable: {e:#}");
+            return None;
+        }
+    };
+    let manager = match zbus::Proxy::new(
         &conn,
         "org.freedesktop.login1",
         "/org/freedesktop/login1",
         "org.freedesktop.login1.Manager",
     )
     .await
-    .ok()?;
-    let uid = unsafe { libc::getuid() };
+    {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::debug!("logind manager proxy failed: {e:#}");
+            return None;
+        }
+    };
+    let uid = current_uid();
     let sessions: Vec<(String, u32, String, String, zbus::zvariant::OwnedObjectPath)> =
-        manager.call("ListSessions", &()).await.ok()?;
+        match manager.call("ListSessions", &()).await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::debug!("logind ListSessions failed: {e:#}");
+                return None;
+            }
+        };
     let mut out = ActiveSessions::default();
     for (id, session_uid, _user, _seat, path) in sessions {
         if session_uid != uid {
             continue;
         }
-        let Ok(session) = zbus::Proxy::new(
+        let session = match zbus::Proxy::new(
             &conn,
             "org.freedesktop.login1",
             path.as_str(),
             "org.freedesktop.login1.Session",
         )
         .await
-        else {
-            continue;
+        {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::debug!(session = %path, "logind session proxy failed: {e:#}");
+                continue;
+            }
         };
         let active: bool = session.get_property("Active").await.unwrap_or(false);
         if !active {
+            continue;
+        }
+        let locked: bool = session.get_property("LockedHint").await.unwrap_or(false);
+        if locked {
             continue;
         }
         let class: String = session.get_property("Class").await.unwrap_or_default();
@@ -78,8 +108,7 @@ async fn active_sessions() -> Option<ActiveSessions> {
     Some(out)
 }
 
-fn proc_environ(pid: u32) -> Option<HashMap<String, String>> {
-    let raw = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+fn parse_environ(raw: &[u8]) -> HashMap<String, String> {
     let mut env = HashMap::new();
     for pair in raw.split(|b| *b == 0) {
         let Some(eq) = pair.iter().position(|b| *b == b'=') else {
@@ -89,13 +118,15 @@ fn proc_environ(pid: u32) -> Option<HashMap<String, String>> {
         let value = String::from_utf8_lossy(&pair[eq + 1..]).into_owned();
         env.insert(key, value);
     }
-    Some(env)
+    env
 }
 
-fn proc_tty_nr(pid: u32) -> i32 {
-    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-        return 0;
-    };
+fn proc_environ(pid: u32) -> Option<HashMap<String, String>> {
+    let raw = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    Some(parse_environ(&raw))
+}
+
+fn parse_tty_nr(stat: &str) -> i32 {
     let Some(close) = stat.rfind(')') else {
         return 0;
     };
@@ -104,6 +135,13 @@ fn proc_tty_nr(pid: u32) -> i32 {
         .nth(4)
         .and_then(|v| v.parse::<i32>().ok())
         .unwrap_or(0)
+}
+
+fn proc_tty_nr(pid: u32) -> i32 {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return 0;
+    };
+    parse_tty_nr(&stat)
 }
 
 fn tty_from_nr(tty_nr: i32) -> Option<i32> {
@@ -122,17 +160,28 @@ struct Compositor {
     dbus: Option<String>,
 }
 
-fn listening_wayland_sockets() -> HashMap<String, PathBuf> {
-    let Ok(table) = std::fs::read_to_string("/proc/net/unix") else {
-        return HashMap::new();
-    };
+fn parse_unix_sockets(table: &str) -> HashMap<String, PathBuf> {
     let mut out = HashMap::new();
     for line in table.lines().skip(1) {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() < 8 || fields[5] != "01" || fields[3] != "00010000" {
+        let mut it = line.split_whitespace();
+        let _ = it.next();
+        let _ = it.next();
+        let _ = it.next();
+        let flags = it.next();
+        let _ = it.next();
+        let st = it.next();
+        let inode = it.next();
+        let (Some(flags), Some(st), Some(inode)) = (flags, st, inode) else {
+            continue;
+        };
+        if st != "01" || flags != "00010000" {
             continue;
         }
-        let path = PathBuf::from(fields[7]);
+        let rest: Vec<&str> = it.collect();
+        if rest.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(rest.join(" "));
         if !path.is_absolute() {
             continue;
         }
@@ -145,9 +194,16 @@ fn listening_wayland_sockets() -> HashMap<String, PathBuf> {
         if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
-        out.insert(fields[6].to_string(), path);
+        out.insert(inode.to_string(), path);
     }
     out
+}
+
+fn listening_wayland_sockets() -> HashMap<String, PathBuf> {
+    let Ok(table) = std::fs::read_to_string("/proc/net/unix") else {
+        return HashMap::new();
+    };
+    parse_unix_sockets(&table)
 }
 
 fn owners_of(inodes: &HashSet<String>) -> HashMap<String, Vec<u32>> {
@@ -188,6 +244,10 @@ fn owners_of(inodes: &HashSet<String>) -> HashMap<String, Vec<u32>> {
     out
 }
 
+fn pid_alive(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
 fn socket_is_live(path: &Path) -> bool {
     match UnixStream::connect(path) {
         Ok(mut stream) => {
@@ -207,7 +267,7 @@ fn scan_compositors() -> Vec<Compositor> {
     if sockets.is_empty() {
         return Vec::new();
     }
-    let uid = unsafe { libc::getuid() };
+    let uid = current_uid();
     let inodes: HashSet<String> = sockets
         .iter()
         .filter(|(_, path)| uid_of(path) == Some(uid))
@@ -219,26 +279,30 @@ fn scan_compositors() -> Vec<Compositor> {
         let Some(pids) = owners.get(&ino) else {
             continue;
         };
-        if !socket_is_live(&path) {
+        if !pids.iter().any(|p| pid_alive(*p)) {
             continue;
         }
         let runtime_dir = path.parent().unwrap_or(Path::new("/")).to_path_buf();
-        let pid = pids
+        let snapshot: Vec<(u32, String)> = pids
             .iter()
-            .copied()
-            .min_by_key(|pid| {
-                let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"))
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
-                (!COMPOSITORS.contains(&comm.as_str()), *pid)
+            .map(|pid| {
+                (
+                    *pid,
+                    std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string(),
+                )
             })
-            .unwrap_or(pids[0]);
+            .collect();
+        let Some((pid, comm)) = snapshot
+            .iter()
+            .min_by_key(|(pid, comm)| (!COMPOSITORS.contains(&comm.as_str()), *pid))
+            .cloned()
+        else {
+            continue;
+        };
         let env = proc_environ(pid).unwrap_or_default();
-        let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"))
-            .unwrap_or_default()
-            .trim()
-            .to_string();
         let Some(display) = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -341,4 +405,56 @@ pub(crate) async fn resolve() -> Option<SessionEnv> {
         dbus_session_bus_address: best.dbus.clone(),
         xdg_runtime_dir: best.runtime_dir.to_str().map(str::to_string),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_environ_splits_on_first_equals() {
+        let env = parse_environ(b"WAYLAND_DISPLAY=wayland-1\0DISPLAY=\0NOEQUALS\0X=a=b=c\0");
+        assert_eq!(
+            env.get("WAYLAND_DISPLAY").map(String::as_str),
+            Some("wayland-1")
+        );
+        assert_eq!(env.get("DISPLAY").map(String::as_str), Some(""));
+        assert_eq!(env.get("X").map(String::as_str), Some("a=b=c"));
+        assert!(!env.contains_key("NOEQUALS"));
+    }
+
+    #[test]
+    fn parse_tty_nr_reads_field_after_comm() {
+        let stat = "123 (my (weird) proc) S 1 2 3 1048577 4 5";
+        assert_eq!(parse_tty_nr(stat), 1048577);
+        assert_eq!(parse_tty_nr("no parens here"), 0);
+        assert_eq!(parse_tty_nr("1 (x) S"), 0);
+    }
+
+    #[test]
+    fn tty_from_nr_only_accepts_primary_ttys() {
+        assert_eq!(tty_from_nr((4 << 8) | 2), Some(2));
+        assert_eq!(tty_from_nr((5 << 8) | 2), None);
+        assert_eq!(tty_from_nr(0), None);
+    }
+
+    #[test]
+    fn parse_unix_sockets_filters_listening_wayland_sockets() {
+        let table = "\
+Num       RefCount Protocol Flags    Type St Inode Path
+0000000000000000: 00000002 00000000 00010000 0001 01 11111 /run/user/1000/wayland-1
+0000000000000000: 00000002 00000000 00010000 0001 01 22222 /run/user/1000/wayland-0.lock
+0000000000000000: 00000002 00000000 00010000 0001 01 33333 /run/user/1000/other-1
+0000000000000000: 00000002 00000000 00000000 0001 01 44444 /run/user/1000/wayland-2
+0000000000000000: 00000002 00000000 00010000 0001 03 55555 /run/user/1000/wayland-3
+0000000000000000: 00000002 00000000 00010000 0001 01 66666 @wayland-4
+0000000000000000: 00000002 00000000 00010000 0001 01 77777 relative/wayland-5
+";
+        let out = parse_unix_sockets(table);
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out.get("11111"),
+            Some(&PathBuf::from("/run/user/1000/wayland-1"))
+        );
+    }
 }

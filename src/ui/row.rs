@@ -6,12 +6,12 @@ use gtk4::prelude::*;
 use super::list::request_rebuild;
 use super::state::UiHandles;
 use super::theme::{net_icon_live, themed_icon};
-use crate::nm_client::aps::{Bands, FREQ_2_4_MIN, FREQ_5_MIN, FREQ_6_MIN};
-use crate::state::{Ap, BackendCmd, Secret, Ssid};
+use crate::nm_client::aps::Bands;
+use crate::state::{Ap, BackendCmd, Ssid};
 
 pub(crate) const SSID_CHARS: i32 = 20;
 
-fn a11y_label(widget: &impl IsA<gtk4::Accessible>, label: &str) {
+pub(crate) fn a11y_label(widget: &impl IsA<gtk4::Accessible>, label: &str) {
     widget.update_property(&[gtk4::accessible::Property::Label(label)]);
 }
 
@@ -47,19 +47,28 @@ pub(crate) fn ensure_expanded_visible(h: &UiHandles, ssid: &Ssid) {
     }
 }
 
+fn scroll_span_ms(base_span: u32, dist: f64) -> u32 {
+    ((base_span as f64 * (dist / 300.0).max(1.0)).min(420.0)) as u32
+}
+
 pub(crate) fn animate_scroll_to(h: &UiHandles, target: f64) {
     let adj = h.scroll.vadjustment();
     let start = adj.value();
+    let clamped = |adj: &gtk4::Adjustment, v: f64| {
+        let max = (adj.upper() - adj.page_size()).max(0.0);
+        v.clamp(0.0, max)
+    };
     if (target - start).abs() < 1.0 {
+        adj.set_value(clamped(&adj, target));
         return;
     }
     let base_span = crate::ui::motion::reveal_ms();
     if base_span == 0 {
-        adj.set_value(target);
+        adj.set_value(clamped(&adj, target));
         return;
     }
     let dist = (target - start).abs();
-    let span = ((base_span as f64 * (dist / 300.0).max(1.0)).min(420.0)) as u32;
+    let span = scroll_span_ms(base_span, dist);
     if let Some(id) = h.scroll_tick.borrow_mut().take() {
         id.remove();
     }
@@ -67,9 +76,15 @@ pub(crate) fn animate_scroll_to(h: &UiHandles, target: f64) {
     let scroll = h.scroll.clone();
     let slot = h.scroll_tick.clone();
     let span_f = span as f64;
+    let expected = std::rc::Rc::new(std::cell::Cell::new(start));
+    let expected_tick = expected.clone();
     let id = scroll.clone().add_tick_callback(move |_, _| {
         let p = ((crate::ui::motion::now_ms() - t0) as f64 / span_f).clamp(0.0, 1.0);
         let adj = scroll.vadjustment();
+        if p < 1.0 && (adj.value() - expected_tick.get()).abs() > 1.5 {
+            slot.borrow_mut().take();
+            return gtk4::glib::ControlFlow::Break;
+        }
         if p >= 1.0 {
             slot.borrow_mut().take();
             let max = (adj.upper() - adj.page_size()).max(0.0);
@@ -77,7 +92,10 @@ pub(crate) fn animate_scroll_to(h: &UiHandles, target: f64) {
             gtk4::glib::ControlFlow::Break
         } else {
             let eased = p * p * (3.0 - 2.0 * p);
-            adj.set_value(start + (target - start) * eased);
+            let max = (adj.upper() - adj.page_size()).max(0.0);
+            let v = (start + (target - start) * eased).clamp(0.0, max);
+            expected_tick.set(v);
+            adj.set_value(v);
             gtk4::glib::ControlFlow::Continue
         }
     });
@@ -120,7 +138,13 @@ pub(crate) fn focus_adjacent_chevron(h: &UiHandles, down: bool) -> bool {
         None
     });
     let target = match current {
-        None => 0,
+        None => {
+            if down {
+                0
+            } else {
+                buttons.len() - 1
+            }
+        }
         Some(i) if down => (i + 1).min(buttons.len() - 1),
         Some(i) => i.saturating_sub(1),
     };
@@ -130,7 +154,7 @@ pub(crate) fn focus_adjacent_chevron(h: &UiHandles, down: bool) -> bool {
     }
     let (target_ssid, btn) = buttons[target].clone();
     btn.add_css_class("rnet-focused");
-    btn.grab_focus();
+    grab_focus_keep_scroll(h, btn.upcast_ref());
     if let Some(row) = h.rows.borrow().get(&target_ssid).cloned()
         && let Some(bounds) = row.compute_bounds(&h.list)
     {
@@ -153,6 +177,8 @@ pub(crate) fn focus_adjacent_chevron(h: &UiHandles, down: bool) -> bool {
 pub(crate) fn detail_line(text: &str) -> gtk4::Label {
     let l = gtk4::Label::new(Some(text));
     l.set_halign(gtk4::Align::Start);
+    l.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    l.set_max_width_chars(48);
     l.add_css_class("dim-label");
     l
 }
@@ -172,10 +198,19 @@ fn copyable_line(label: &str, value: &str) -> gtk4::Box {
     btn.set_valign(gtk4::Align::Center);
     btn.set_tooltip_text(Some("Copy"));
     btn.set_focus_on_click(false);
+    a11y_label(&btn, &format!("Copy {label}"));
     let value = value.to_string();
-    btn.connect_clicked(move |_| {
+    btn.connect_clicked(move |btn| {
         if let Some(display) = gtk4::gdk::Display::default() {
             display.clipboard().set_text(&value);
+            btn.set_tooltip_text(Some("Copied"));
+            let btn2 = btn.clone();
+            gtk4::glib::timeout_add_local_once(std::time::Duration::from_millis(1500), move || {
+                btn2.set_tooltip_text(Some("Copy"));
+            });
+        } else {
+            tracing::warn!("clipboard unavailable; copy failed");
+            btn.set_tooltip_text(Some("Clipboard unavailable"));
         }
     });
     row.append(&btn);
@@ -214,8 +249,9 @@ pub(crate) fn flat_icon_button(icon: &str, pixel: i32, tooltip: &str) -> gtk4::B
     btn.set_valign(gtk4::Align::Center);
     btn.set_halign(gtk4::Align::Center);
     btn.set_tooltip_text(Some(tooltip));
-    btn.set_focusable(false);
+    btn.set_focusable(true);
     btn.set_focus_on_click(false);
+    a11y_label(&btn, tooltip);
     btn
 }
 
@@ -232,7 +268,16 @@ pub(crate) fn action_button(
             mark_connecting(&h2, &ssid, false, false);
             set_row_connecting(&h2, &ssid, true);
         }
-        let _ = h2.cmd_tx.try_send(cmd2.clone());
+        if h2.cmd_tx.try_send(cmd2.clone()).is_err() {
+            tracing::warn!("command dropped; backend channel full");
+            if let Some(ssid) = target_ssid(&cmd2) {
+                h2.connecting.borrow_mut().remove(&ssid);
+                if let Some(id) = h2.refresh_intervals.borrow_mut().remove(&ssid) {
+                    id.remove();
+                }
+                set_row_connecting(&h2, &ssid, false);
+            }
+        }
     })
 }
 
@@ -272,14 +317,94 @@ fn target_ssid(cmd: &BackendCmd) -> Option<Ssid> {
     }
 }
 
+fn flip_connect_button(
+    h: &UiHandles,
+    ssid: &Ssid,
+    btn: &gtk4::Button,
+    into_card: bool,
+    actions: &gtk4::Box,
+    home: &gtk4::Box,
+    anchor: &gtk4::Box,
+) {
+    let span = crate::ui::motion::reveal_ms();
+    let generation = {
+        let mut gens = h.flip_gens.borrow_mut();
+        let next = gens.get(ssid).copied().unwrap_or(0) + 1;
+        gens.insert(ssid.clone(), next);
+        next
+    };
+    if span == 0 {
+        btn.unparent();
+        if into_card {
+            actions.prepend(btn);
+        } else {
+            home.insert_child_after(btn, Some(anchor));
+        }
+        btn.set_opacity(1.0);
+        btn.set_margin_top(0);
+        btn.set_margin_bottom(0);
+        return;
+    }
+    let from = btn.compute_bounds(&h.list);
+    btn.unparent();
+    if into_card {
+        actions.prepend(btn);
+    } else {
+        home.insert_child_after(btn, Some(anchor));
+    }
+    btn.set_opacity(0.0);
+    let h2 = h.clone();
+    let ssid_owned = ssid.clone();
+    let started = std::cell::Cell::new(false);
+    let t0 = std::cell::Cell::new(0i64);
+    let dy = std::cell::Cell::new(0i32);
+    let span_f = span as f64;
+    btn.clone().add_tick_callback(move |w, _| {
+        if h2.flip_gens.borrow().get(&ssid_owned) != Some(&generation) {
+            return gtk4::glib::ControlFlow::Break;
+        }
+        if !started.replace(true) {
+            let widget = w.clone();
+            let from = from;
+            let to = widget.compute_bounds(&h2.list);
+            let (Some(from), Some(to)) = (from, to) else {
+                widget.set_opacity(1.0);
+                return gtk4::glib::ControlFlow::Break;
+            };
+            let ddy = (from.y() - to.y()).round() as i32;
+            dy.set(ddy);
+            t0.set(crate::ui::motion::now_ms());
+            widget.set_margin_top(ddy);
+            widget.set_margin_bottom(-ddy);
+            widget.set_opacity(1.0);
+            if ddy == 0 {
+                return gtk4::glib::ControlFlow::Break;
+            }
+            return gtk4::glib::ControlFlow::Continue;
+        }
+        let p = ((crate::ui::motion::now_ms() - t0.get()) as f64 / span_f).clamp(0.0, 1.0);
+        let eased = crate::ui::motion::ease_out_cubic(p);
+        let off = (dy.get() as f64 * (1.0 - eased)).round() as i32;
+        w.set_margin_top(off);
+        w.set_margin_bottom(-off);
+        if p >= 1.0 {
+            w.set_margin_top(0);
+            w.set_margin_bottom(0);
+            gtk4::glib::ControlFlow::Break
+        } else {
+            gtk4::glib::ControlFlow::Continue
+        }
+    });
+}
+
 pub(crate) fn animate_expansion(h: &UiHandles, target: &Option<Ssid>) {
     let target = target.as_ref();
-    for (ssid, rev) in h.revealers.borrow().iter() {
+    for (ssid, rev) in h.revealers.borrow().clone().iter() {
         let open = target == Some(ssid);
         rev.set_transition_duration(crate::ui::motion::reveal_ms());
         rev.set_reveal_child(open);
     }
-    for (ssid, img) in h.chevrons.borrow().iter() {
+    for (ssid, img) in h.chevrons.borrow().clone().iter() {
         let name = if target == Some(ssid) {
             "pan-up-symbolic"
         } else {
@@ -287,7 +412,7 @@ pub(crate) fn animate_expansion(h: &UiHandles, target: &Option<Ssid>) {
         };
         img.set_icon_name(Some(&themed_icon(&[name])));
     }
-    for (ssid, (btn, home, anchor)) in h.action_btns.borrow().iter() {
+    for (ssid, (btn, home, anchor)) in h.action_btns.borrow().clone().iter() {
         let _ = &anchor;
         if h.model
             .borrow()
@@ -306,57 +431,23 @@ pub(crate) fn animate_expansion(h: &UiHandles, target: &Option<Ssid>) {
             .is_some_and(|p| &p == actions.upcast_ref::<gtk4::Widget>());
         if open {
             if !was_in_card {
-                btn.unparent();
-                actions.prepend(btn);
+                flip_connect_button(h, ssid, btn, true, &actions, home, anchor);
             }
-            let span = crate::ui::motion::reveal_ms();
-            if span == 0 {
-                btn.set_opacity(1.0);
-            } else {
-                btn.set_opacity(0.0);
-                let h2 = h.clone();
-                let ssid2 = ssid.clone();
-                let btn2 = btn.clone();
-                gtk4::glib::timeout_add_local_once(
-                    std::time::Duration::from_millis(span as u64),
-                    move || {
-                        if h2.expanded.borrow().as_ref() == Some(&ssid2) {
-                            btn2.set_opacity(1.0);
-                        }
-                    },
-                );
-            }
-        } else if was_in_card && crate::ui::motion::reveal_ms() > 0 {
-            btn.set_opacity(0.0);
-            let h2 = h.clone();
-            let ssid2 = ssid.clone();
-            let btn2 = btn.clone();
-            let home2 = home.clone();
-            let anchor2 = anchor.clone();
-            let actions2 = actions.clone();
-            gtk4::glib::timeout_add_local_once(
-                std::time::Duration::from_millis(crate::ui::motion::reveal_ms() as u64),
-                move || {
-                    if h2.expanded.borrow().as_ref() != Some(&ssid2)
-                        && btn2
-                            .parent()
-                            .is_some_and(|p| p == *actions2.upcast_ref::<gtk4::Widget>())
-                    {
-                        home2.insert_child_after(&btn2, Some(&anchor2));
-                    }
-                    btn2.set_opacity(1.0);
-                },
-            );
+        } else if was_in_card {
+            flip_connect_button(h, ssid, btn, false, &actions, home, anchor);
         } else {
             btn.set_visible(true);
             btn.set_opacity(1.0);
+            btn.set_margin_top(0);
+            btn.set_margin_bottom(0);
+            btn.unparent();
             home.insert_child_after(btn, Some(anchor));
         }
     }
-    for (ssid, l) in h.ssid_labels.borrow().iter() {
+    for (ssid, l) in h.ssid_labels.borrow().clone().iter() {
         if target == Some(ssid) {
-            l.set_ellipsize(gtk4::pango::EllipsizeMode::None);
-            l.set_max_width_chars(SSID_CHARS);
+            l.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            l.set_max_width_chars(SSID_CHARS + 8);
         } else {
             l.set_ellipsize(gtk4::pango::EllipsizeMode::End);
             l.set_max_width_chars(SSID_CHARS);
@@ -370,7 +461,7 @@ pub(crate) fn animate_expansion(h: &UiHandles, target: &Option<Ssid>) {
             let expanded = h.expanded.clone();
             let ssid = ssid.clone();
             gtk4::glib::timeout_add_local_once(
-                std::time::Duration::from_millis(crate::ui::motion::REVEAL_MS as u64 + 180),
+                std::time::Duration::from_millis(crate::ui::motion::reveal_ms() as u64 + 180),
                 move || {
                     if !h2.visible.get() || h2.any_entry_focused() {
                         return;
@@ -497,13 +588,13 @@ pub(crate) fn set_expanded(h: &UiHandles, ssid: Option<&Ssid>) {
         }
     }
     h.anim_until
-        .set(gtk4::glib::monotonic_time() / 1000 + crate::ui::motion::REVEAL_MS as i64 + 80);
+        .set(gtk4::glib::monotonic_time() / 1000 + crate::ui::motion::reveal_ms() as i64 + 80);
     (h.fit)();
     h.sync_focus();
 
     let h2 = h.clone();
     gtk4::glib::timeout_add_local_once(
-        std::time::Duration::from_millis(crate::ui::motion::REVEAL_MS as u64 + 40),
+        std::time::Duration::from_millis(crate::ui::motion::reveal_ms() as u64 + 40),
         move || {
             (h2.fit)();
         },
@@ -542,35 +633,40 @@ pub(crate) fn clear_stale_errors(h: &UiHandles, keep: Option<&Ssid>) {
 }
 
 pub(crate) fn set_row_connecting(h: &UiHandles, ssid: &Ssid, on: bool) {
-    if let Some((btn, _, _)) = h.action_btns.borrow().get(ssid) {
-        btn.set_sensitive(!on);
-        let inner = btn.child();
-        match inner.and_then(|c| c.downcast::<gtk4::Box>().ok()) {
-            Some(bx) => {
-                let mut child = bx.first_child();
-                while let Some(w) = child {
-                    child = w.next_sibling();
-                    if let Some(spin) = w.downcast_ref::<gtk4::Spinner>() {
-                        spin.set_visible(on);
-                        if on {
-                            spin.start();
-                        } else {
-                            spin.stop();
-                        }
-                    } else if let Some(l) = w.downcast_ref::<gtk4::Label>() {
-                        l.set_text(if on { "Connecting…" } else { "Connect" });
-                    }
+    let Some((btn, _, _)) = h.action_btns.borrow().get(ssid).cloned() else {
+        return;
+    };
+    btn.set_sensitive(!on);
+    a11y_label(
+        &btn,
+        &if on {
+            format!("Connecting to {}", ssid.as_str())
+        } else {
+            format!("Connect to {}", ssid.as_str())
+        },
+    );
+    let inner = btn.child();
+    if let Some(bx) = inner.and_then(|c| c.downcast::<gtk4::Box>().ok()) {
+        let mut child = bx.first_child();
+        while let Some(w) = child {
+            child = w.next_sibling();
+            if let Some(spin) = w.downcast_ref::<gtk4::Spinner>() {
+                spin.set_visible(on);
+                if on {
+                    spin.start();
+                } else {
+                    spin.stop();
                 }
+            } else if let Some(l) = w.downcast_ref::<gtk4::Label>() {
+                l.set_text(if on { "Connecting…" } else { "Connect" });
             }
-            None => btn.set_label(if on { "Connecting…" } else { "Connect" }),
         }
     }
 }
 
 pub(crate) fn mark_connecting(h: &UiHandles, ssid: &Ssid, with_password: bool, unsaved: bool) {
-    h.connecting
-        .borrow_mut()
-        .insert(ssid.clone(), Instant::now() + CONNECT_TIMEOUT);
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    h.connecting.borrow_mut().insert(ssid.clone(), deadline);
     if with_password {
         h.pw_attempt.borrow_mut().insert(ssid.clone());
     }
@@ -578,40 +674,47 @@ pub(crate) fn mark_connecting(h: &UiHandles, ssid: &Ssid, with_password: bool, u
         h.unsaved_attempt.borrow_mut().insert(ssid.clone());
     }
     h.errors.borrow_mut().remove(ssid);
+    if let Some(old_id) = h.refresh_intervals.borrow_mut().remove(ssid) {
+        old_id.remove();
+    }
 
     {
         let h2 = h.clone();
-        let ssid = ssid.clone();
-        gtk4::glib::timeout_add_local(Duration::from_secs(1), move || {
-            if h2.connecting.borrow().contains_key(&ssid) {
+        let ssid_iv = ssid.clone();
+        let id = gtk4::glib::timeout_add_local(Duration::from_secs(1), move || {
+            if h2.connecting.borrow().get(&ssid_iv) == Some(&deadline) {
                 let _ = h2.cmd_tx.try_send(BackendCmd::Refresh);
                 gtk4::glib::ControlFlow::Continue
             } else {
                 gtk4::glib::ControlFlow::Break
             }
         });
+        h.refresh_intervals.borrow_mut().insert(ssid.clone(), id);
     }
     let h2 = h.clone();
     let ssid = ssid.clone();
     gtk4::glib::timeout_add_local_once(CONNECT_TIMEOUT, move || {
-        let expired = h2
-            .connecting
-            .borrow()
-            .get(&ssid)
-            .is_some_and(|d| Instant::now() >= *d);
+        let expired =
+            h2.connecting.borrow().get(&ssid) == Some(&deadline) && Instant::now() >= deadline;
         let still_off = h2.model.borrow().active_ssid.as_ref() != Some(&ssid);
         if !expired || !still_off {
             return;
         }
         h2.connecting.borrow_mut().remove(&ssid);
+        if let Some(id) = h2.refresh_intervals.borrow_mut().remove(&ssid) {
+            id.remove();
+        }
         let used_pw = h2.pw_attempt.borrow_mut().remove(&ssid);
         let was_unsaved = h2.unsaved_attempt.borrow_mut().remove(&ssid);
-        *h2.expanded.borrow_mut() = Some(ssid.clone());
-        *h2.focus_ssid.borrow_mut() = Some(ssid.clone());
+        h2.pw_drafts.borrow_mut().remove(&ssid);
+        if let Some(d) = h2.eap_drafts.borrow_mut().get_mut(&ssid) {
+            d.key_password.clear();
+        }
         if was_unsaved {
             let _ = h2.cmd_tx.try_send(BackendCmd::Forget(ssid.clone()));
         }
         if used_pw {
+            set_expanded(&h2, Some(&ssid));
             flash_error(&h2, &ssid, crate::state::MSG_WRONG_PASSWORD);
         } else {
             h2.errors
@@ -650,11 +753,12 @@ impl ActiveInfo<'_> {
     }
 
     fn band_name(freq_mhz: u32) -> &'static str {
-        if freq_mhz >= FREQ_6_MIN {
+        let bands = Bands::from_freq(Some(freq_mhz));
+        if bands == Bands::B6G {
             "6 GHz"
-        } else if freq_mhz >= FREQ_5_MIN {
+        } else if bands == Bands::B5G {
             "5 GHz"
-        } else if freq_mhz >= FREQ_2_4_MIN {
+        } else if bands == Bands::B2G {
             "2.4 GHz"
         } else {
             ""
@@ -718,90 +822,11 @@ pub(crate) fn wired_row(info: &crate::state::WiredInfo, h: &UiHandles) -> gtk4::
     row
 }
 
-pub const MSG_PASSWORD_SHORT: &str = "Password must be at least 8 characters";
-pub const MSG_PASSWORD_LONG: &str = "Password is too long";
-
-pub(crate) fn submit_password(h: &UiHandles, ssid: &Ssid, was_saved: bool) {
-    if h.connecting.borrow().contains_key(ssid) {
-        return;
-    }
-    let from_entry: Option<String> = h
-        .pw_entries
-        .borrow()
-        .get(ssid)
-        .map(|e| e.text().to_string())
-        .filter(|t| !t.is_empty());
-    let psk = from_entry
-        .or_else(|| h.pw_drafts.borrow().get(ssid).cloned())
-        .unwrap_or_default();
-    let problem = if psk.len() < 8 {
-        Some(MSG_PASSWORD_SHORT)
-    } else if psk.len() > 63 {
-        Some(MSG_PASSWORD_LONG)
-    } else {
-        None
-    };
-    if let Some(problem) = problem {
-        h.errors.borrow_mut().insert(ssid.clone(), problem.into());
-        request_rebuild(h);
-        return;
-    }
-    h.errors.borrow_mut().remove(ssid);
-    show_error_label(h, ssid, None);
-
-    let stale_path = h.pending_secret_paths.borrow_mut().remove(ssid);
-    let had_path = stale_path.is_some();
-    let cmd = if was_saved {
-        BackendCmd::RetrySaved {
-            ssid: ssid.clone(),
-            psk: Secret::from(psk),
-            stale_path,
-        }
-    } else {
-        match stale_path {
-            Some(path) => BackendCmd::ProvideSecret {
-                ssid: ssid.clone(),
-                path,
-                psk: Secret::from(psk),
-            },
-            None => BackendCmd::ConnectSecure {
-                ssid: ssid.clone(),
-                psk: Secret::from(psk),
-            },
-        }
-    };
-    mark_connecting(h, ssid, true, !was_saved && !had_path);
-    let mut need_fit = false;
-    if h.cmd_tx.try_send(cmd).is_err() {
-        h.connecting.borrow_mut().remove(ssid);
-        set_row_connecting(h, ssid, false);
-        h.errors
-            .borrow_mut()
-            .insert(ssid.clone(), "Try again".into());
-        need_fit = true;
-    }
-    *h.expanded.borrow_mut() = None;
-    animate_expansion(h, &None);
-    set_row_connecting(h, ssid, true);
-    h.extra_heights.borrow_mut().remove(ssid);
-    (h.grow)(0);
-    if need_fit {
-        (h.fit)();
-    }
-    let entry_focused = h.pw_entries.borrow().get(ssid).is_some_and(|entry| {
-        let widget = entry.clone().upcast::<gtk4::Widget>();
-        h.focus_widget().as_ref() == Some(&widget)
-    });
-    if entry_focused && let Some((btn, _, _)) = h.action_btns.borrow().get(ssid) {
-        btn.grab_focus();
-    }
-    h.sync_focus();
-}
-
 fn connect_action_button(ap: &Ap, h: &UiHandles) -> gtk4::Button {
     let ssid = ap.ssid.clone();
     let secured = ap.security.is_secured();
     let enterprise = ap.security.is_enterprise();
+    let wep = ap.security.is_wep();
     let saved = ap.saved;
     let h2 = h.clone();
     let already_connecting = h.connecting.borrow().contains_key(&ap.ssid);
@@ -842,11 +867,14 @@ fn connect_action_button(ap: &Ap, h: &UiHandles) -> gtk4::Button {
                 let has_pending = h2.pending_secret_paths.borrow().contains_key(&ssid);
                 let draft = h2.eap_draft(&ssid);
                 let is_tls = draft.method.trim().eq_ignore_ascii_case("tls");
-                let tls_ready = draft.cert_bytes.is_some() && draft.key_bytes.is_some();
-                if (pw_typed || (is_tls && tls_ready))
-                    && (id_typed || has_pending || saved || is_tls)
+                let tls_ready = draft
+                    .cert_bytes
+                    .as_ref()
+                    .is_some_and(|b| !b.is_empty())
+                    && draft.key_bytes.as_ref().is_some_and(|b| !b.is_empty());
+                if super::enterprise::enterprise_connect_ready(pw_typed, tls_ready, id_typed, has_pending, saved, is_tls)
                 {
-                    submit_enterprise(&h2, &ssid, saved);
+                    super::enterprise::submit_enterprise(&h2, &ssid, saved);
                     return;
                 }
                 if saved && !has_pending {
@@ -874,10 +902,10 @@ fn connect_action_button(ap: &Ap, h: &UiHandles) -> gtk4::Button {
                 .pw_drafts
                 .borrow()
                 .get(&ssid)
-                .map(|p| (8..=63).contains(&p.len()))
+                .map(|p| super::enterprise::password_problem(p).is_none())
                 .unwrap_or(false);
             if secured && typed {
-                submit_password(&h2, &ssid, saved);
+                super::enterprise::submit_password(&h2, &ssid, saved);
             } else if !secured {
                 mark_connecting(&h2, &ssid, false, false);
                 set_row_connecting(&h2, &ssid, true);
@@ -903,7 +931,9 @@ fn connect_action_button(ap: &Ap, h: &UiHandles) -> gtk4::Button {
                     set_row_connecting(&h2, &ssid, false);
                 }
             } else if secured {
-                if let Some(entry) = h2.pw_entries.borrow().get(&ssid).cloned() {
+                if wep {
+                    super::placement::open_editor();
+                } else if let Some(entry) = h2.pw_entries.borrow().get(&ssid).cloned() {
                     entry.grab_focus();
                 }
                 return;
@@ -916,540 +946,25 @@ fn connect_action_button(ap: &Ap, h: &UiHandles) -> gtk4::Button {
 }
 fn forget_button(ap: &crate::state::Ap, h: &UiHandles) -> gtk4::Button {
     let ssid = ap.ssid.clone();
-    let tx = h.cmd_tx.clone();
+    let h2 = h.clone();
     let forget = gtk4::Button::with_label("Forget");
     forget.add_css_class("flat");
     forget.set_tooltip_text(Some("Forget network"));
+    a11y_label(&forget, &format!("Forget {}", ap.ssid.as_str()));
     forget.connect_clicked(move |_| {
-        let _ = tx.try_send(BackendCmd::Forget(ssid.clone()));
+        if h2
+            .cmd_tx
+            .try_send(BackendCmd::Forget(ssid.clone()))
+            .is_err()
+        {
+            tracing::warn!(ssid = %ssid.as_str(), "forget command dropped; backend channel full");
+            h2.errors
+                .borrow_mut()
+                .insert(ssid.clone(), "Couldn't reach backend; try again".into());
+            show_error_label(&h2, &ssid, Some("Couldn't reach backend; try again"));
+        }
     });
     forget
-}
-
-fn password_fields(
-    ap: &crate::state::Ap,
-    h: &UiHandles,
-    details: &gtk4::Box,
-    _err_label: gtk4::Label,
-    enterprise: bool,
-) -> gtk4::PasswordEntry {
-    let entry = gtk4::PasswordEntry::new();
-    entry.add_css_class("rnet-field");
-    entry.set_width_chars(12);
-    entry.set_show_peek_icon(true);
-    entry.set_placeholder_text(Some("Password"));
-    a11y_label(&entry, &format!("Password for {}", ap.ssid.as_str()));
-    if let Some(draft) = h.pw_drafts.borrow().get(&ap.ssid) {
-        entry.set_text(draft);
-    }
-    details.append(&entry);
-
-    {
-        let h = h.clone();
-        let ssid = ap.ssid.clone();
-        let was_saved = ap.saved;
-        entry.connect_activate(move |_| {
-            if enterprise {
-                submit_enterprise(&h, &ssid, was_saved);
-            } else {
-                submit_password(&h, &ssid, was_saved);
-            }
-        });
-    }
-    {
-        let h = h.clone();
-        let ssid = ap.ssid.clone();
-        entry.connect_changed(move |e| {
-            let text = e.text();
-            h.pw_drafts
-                .borrow_mut()
-                .insert(ssid.clone(), text.to_string());
-            update_connect_sensitivity(&h, &ssid, true);
-        });
-    }
-    entry
-}
-
-fn register_pw_fields(h: &UiHandles, ap: &crate::state::Ap, entry: gtk4::PasswordEntry) {
-    h.pw_entries.borrow_mut().insert(ap.ssid.clone(), entry);
-    update_connect_sensitivity(h, &ap.ssid, !ap.saved);
-}
-
-fn enterprise_fields(
-    ap: &crate::state::Ap,
-    h: &UiHandles,
-    details: &gtk4::Box,
-) -> gtk4::PasswordEntry {
-    let identity = gtk4::Entry::new();
-    identity.add_css_class("rnet-field");
-    identity.set_icon_from_icon_name(
-        gtk4::EntryIconPosition::Primary,
-        Some("system-user-symbolic"),
-    );
-    identity.set_width_chars(12);
-    identity.set_placeholder_text(Some("Identity (username)"));
-    a11y_label(&identity, &format!("Identity for {}", ap.ssid.as_str()));
-    if let Some(draft) = h.identity_drafts.borrow().get(&ap.ssid) {
-        identity.set_text(draft);
-    }
-    details.append(&identity);
-    h.identity_entries
-        .borrow_mut()
-        .insert(ap.ssid.clone(), identity.clone());
-
-    {
-        let h = h.clone();
-        let ssid = ap.ssid.clone();
-        identity.connect_changed(move |e| {
-            h.identity_drafts
-                .borrow_mut()
-                .insert(ssid.clone(), e.text().to_string());
-            update_connect_sensitivity(&h, &ssid, true);
-        });
-    }
-    {
-        let h = h.clone();
-        let ssid = ap.ssid.clone();
-        let pw = h.pw_entries.borrow().get(&ssid).cloned();
-        identity.connect_activate(move |_| {
-            let target = pw
-                .clone()
-                .or_else(|| h.pw_entries.borrow().get(&ssid).cloned());
-            if let Some(entry) = target {
-                entry.grab_focus();
-            }
-        });
-    }
-    let entry = gtk4::PasswordEntry::new();
-    entry.add_css_class("rnet-field");
-    entry.set_width_chars(12);
-    entry.set_show_peek_icon(true);
-    entry.set_placeholder_text(Some("Password"));
-    a11y_label(&entry, &format!("Password for {}", ap.ssid.as_str()));
-    if let Some(draft) = h.pw_drafts.borrow().get(&ap.ssid) {
-        entry.set_text(draft);
-    }
-    details.append(&entry);
-    {
-        let h = h.clone();
-        let ssid = ap.ssid.clone();
-        let was_saved = ap.saved;
-        entry.connect_activate(move |_| submit_enterprise(&h, &ssid, was_saved));
-    }
-    {
-        let h = h.clone();
-        let ssid = ap.ssid.clone();
-        entry.connect_changed(move |e| {
-            h.pw_drafts
-                .borrow_mut()
-                .insert(ssid.clone(), e.text().to_string());
-            update_connect_sensitivity(&h, &ssid, true);
-        });
-    }
-    h.pw_entries
-        .borrow_mut()
-        .insert(ap.ssid.clone(), entry.clone());
-    advanced_enterprise_section(ap, h, details);
-    update_connect_sensitivity(h, &ap.ssid, !ap.saved);
-    entry
-}
-
-fn with_eap_draft(h: &UiHandles, ssid: &Ssid, f: impl FnOnce(&mut super::state::EnterpriseDraft)) {
-    let mut draft = h.eap_draft(ssid);
-    f(&mut draft);
-    h.store_eap_draft(ssid.clone(), draft);
-}
-
-fn pick_cert_file(h: UiHandles, title: &str, on_pick: Rc<dyn Fn(Vec<u8>, String)>) {
-    let window = h.root.clone();
-    let dialog = gtk4::FileDialog::new();
-    dialog.set_title(title);
-    gtk4::glib::MainContext::default().spawn_local(async move {
-        let Ok(file) = dialog.open_future(Some(&window)).await else {
-            return;
-        };
-        let Ok((bytes, _)) = file.load_bytes(gtk4::gio::Cancellable::NONE) else {
-            return;
-        };
-        let name = file
-            .basename()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "certificate".to_string());
-        on_pick(bytes.to_vec(), name);
-    });
-}
-
-fn cert_file_button(h: &UiHandles, initial: &str) -> gtk4::Button {
-    let btn = gtk4::Button::with_label(if initial.is_empty() {
-        "Choose file…"
-    } else {
-        initial
-    });
-    btn.add_css_class("flat");
-    h.track_eap_widget(&btn.clone().upcast());
-    btn
-}
-
-fn advanced_enterprise_section(ap: &crate::state::Ap, h: &UiHandles, details: &gtk4::Box) {
-    let ssid = ap.ssid.clone();
-    let draft = h.eap_draft(&ssid);
-    let expander = gtk4::Expander::new(Some("Advanced"));
-    expander.set_expanded(false);
-    let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    vbox.set_margin_start(4);
-    vbox.set_margin_end(4);
-    vbox.set_margin_top(4);
-
-    let method_items = ["PEAP", "TTLS", "EAP-TLS", "FAST"];
-    let method_values = ["peap", "ttls", "tls", "fast"];
-    let method_idx = method_values
-        .iter()
-        .position(|m| *m == draft.method.trim().to_lowercase())
-        .unwrap_or(0) as u32;
-    let method_dd = gtk4::DropDown::from_strings(method_items.as_slice());
-    method_dd.set_selected(method_idx);
-    h.track_eap_widget(&method_dd.clone().upcast());
-    let method_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    method_row.append(&detail_line("EAP method:"));
-    method_dd.set_hexpand(true);
-    method_row.append(&method_dd);
-    vbox.append(&method_row);
-
-    let phase2_items = ["MSCHAPv2", "PAP", "CHAP", "MS-CHAP", "GTC"];
-    let phase2_values = ["mschapv2", "pap", "chap", "mschap", "gtc"];
-    let phase2_idx = phase2_values
-        .iter()
-        .position(|m| *m == draft.phase2.trim().to_lowercase())
-        .unwrap_or(0) as u32;
-    let phase2_dd = gtk4::DropDown::from_strings(phase2_items.as_slice());
-    phase2_dd.set_selected(phase2_idx);
-    h.track_eap_widget(&phase2_dd.clone().upcast());
-    let phase2_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    phase2_row.append(&detail_line("Phase 2:"));
-    phase2_dd.set_hexpand(true);
-    phase2_row.append(&phase2_dd);
-    vbox.append(&phase2_row);
-
-    let anon = gtk4::Entry::new();
-    anon.add_css_class("rnet-field");
-    anon.set_icon_from_icon_name(
-        gtk4::EntryIconPosition::Primary,
-        Some("system-user-symbolic"),
-    );
-    anon.set_placeholder_text(Some("Anonymous identity (optional)"));
-    anon.set_text(&draft.anonymous);
-    h.track_eap_widget(&anon.clone().upcast());
-    vbox.append(&anon);
-    let domain = gtk4::Entry::new();
-    domain.add_css_class("rnet-field");
-    domain.set_icon_from_icon_name(
-        gtk4::EntryIconPosition::Primary,
-        Some("network-server-symbolic"),
-    );
-    domain.set_placeholder_text(Some("Domain suffix (optional)"));
-    domain.set_text(&draft.domain);
-    h.track_eap_widget(&domain.clone().upcast());
-    vbox.append(&domain);
-
-    let ca_dd = gtk4::DropDown::from_strings(&[
-        "System CA certificates",
-        "No CA validation",
-        "Choose CA file…",
-    ]);
-    ca_dd.set_selected(draft.ca_mode.min(2));
-    h.track_eap_widget(&ca_dd.clone().upcast());
-    let ca_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    ca_row.append(&detail_line("CA certificate:"));
-    ca_dd.set_hexpand(true);
-    ca_row.append(&ca_dd);
-    vbox.append(&ca_row);
-
-    let ca_btn = cert_file_button(h, &draft.ca_name);
-    let ca_btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    ca_btn_row.set_visible(draft.ca_mode == 2);
-    ca_btn_row.append(&ca_btn);
-    vbox.append(&ca_btn_row);
-
-    let cert_btn = cert_file_button(h, &draft.cert_name);
-    let cert_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    cert_row.append(&detail_line("Client certificate:"));
-    cert_btn.set_hexpand(true);
-    cert_row.append(&cert_btn);
-    vbox.append(&cert_row);
-    let key_btn = cert_file_button(h, &draft.key_name);
-    let key_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    key_row.append(&detail_line("Private key:"));
-    key_btn.set_hexpand(true);
-    key_row.append(&key_btn);
-    vbox.append(&key_row);
-    let keypw = gtk4::PasswordEntry::new();
-    keypw.add_css_class("rnet-field");
-    keypw.set_width_chars(12);
-    keypw.set_show_peek_icon(true);
-    keypw.set_placeholder_text(Some("Private key password (optional)"));
-    keypw.set_text(&draft.key_password);
-    h.track_eap_widget(&keypw.clone().upcast());
-    vbox.append(&keypw);
-
-    let is_tls = draft.method.trim().eq_ignore_ascii_case("tls");
-    phase2_row.set_visible(!is_tls);
-    cert_row.set_visible(is_tls);
-    key_row.set_visible(is_tls);
-    keypw.set_visible(is_tls);
-
-    {
-        let h = h.clone();
-        let ssid = ssid.clone();
-        let phase2_row = phase2_row.clone();
-        let cert_row = cert_row.clone();
-        let key_row = key_row.clone();
-        let keypw = keypw.clone();
-        method_dd.connect_notify_local(Some("selected"), move |dd, _| {
-            let idx = dd.selected() as usize;
-            let method = method_values[idx].to_string();
-            let tls = method == "tls";
-            phase2_row.set_visible(!tls);
-            cert_row.set_visible(tls);
-            key_row.set_visible(tls);
-            keypw.set_visible(tls);
-            with_eap_draft(&h, &ssid, |d| d.method = method);
-            update_connect_sensitivity(&h, &ssid, true);
-        });
-    }
-    {
-        let h = h.clone();
-        let ssid = ssid.clone();
-        phase2_dd.connect_notify_local(Some("selected"), move |dd, _| {
-            let value = phase2_values[dd.selected() as usize].to_string();
-            with_eap_draft(&h, &ssid, |d| d.phase2 = value);
-        });
-    }
-    {
-        let h = h.clone();
-        let ssid = ssid.clone();
-        anon.connect_changed(move |e| {
-            let text = e.text().to_string();
-            with_eap_draft(&h, &ssid, |d| d.anonymous = text);
-        });
-    }
-    {
-        let h = h.clone();
-        let ssid = ssid.clone();
-        domain.connect_changed(move |e| {
-            let text = e.text().to_string();
-            with_eap_draft(&h, &ssid, |d| d.domain = text);
-        });
-    }
-    {
-        let h = h.clone();
-        let ssid = ssid.clone();
-        let ca_btn_row = ca_btn_row.clone();
-        ca_dd.connect_notify_local(Some("selected"), move |dd, _| {
-            let idx = dd.selected();
-            ca_btn_row.set_visible(idx == 2);
-            with_eap_draft(&h, &ssid, |d| d.ca_mode = idx);
-            update_connect_sensitivity(&h, &ssid, true);
-        });
-    }
-    {
-        let h = h.clone();
-        let ssid = ssid.clone();
-        let btn = ca_btn.clone();
-        ca_btn.connect_clicked(move |_| {
-            let h = h.clone();
-            let ssid = ssid.clone();
-            let btn = btn.clone();
-            pick_cert_file(
-                h.clone(),
-                "Choose CA certificate",
-                Rc::new(move |bytes, name| {
-                    btn.set_label(&format!("CA: {name}"));
-                    with_eap_draft(&h, &ssid, |d| {
-                        d.ca_bytes = Some(bytes);
-                        d.ca_name = name;
-                    });
-                    update_connect_sensitivity(&h, &ssid, true);
-                }),
-            );
-        });
-    }
-    {
-        let h = h.clone();
-        let ssid = ssid.clone();
-        let btn = cert_btn.clone();
-        cert_btn.connect_clicked(move |_| {
-            let h = h.clone();
-            let ssid = ssid.clone();
-            let btn = btn.clone();
-            pick_cert_file(
-                h.clone(),
-                "Choose client certificate",
-                Rc::new(move |bytes, name| {
-                    btn.set_label(&format!("Certificate: {name}"));
-                    with_eap_draft(&h, &ssid, |d| {
-                        d.cert_bytes = Some(bytes);
-                        d.cert_name = name;
-                    });
-                    update_connect_sensitivity(&h, &ssid, true);
-                }),
-            );
-        });
-    }
-    {
-        let h = h.clone();
-        let ssid = ssid.clone();
-        let btn = key_btn.clone();
-        key_btn.connect_clicked(move |_| {
-            let h = h.clone();
-            let ssid = ssid.clone();
-            let btn = btn.clone();
-            pick_cert_file(
-                h.clone(),
-                "Choose private key",
-                Rc::new(move |bytes, name| {
-                    btn.set_label(&format!("Key: {name}"));
-                    with_eap_draft(&h, &ssid, |d| {
-                        d.key_bytes = Some(bytes);
-                        d.key_name = name;
-                    });
-                    update_connect_sensitivity(&h, &ssid, true);
-                }),
-            );
-        });
-    }
-    {
-        let h = h.clone();
-        let ssid = ssid.clone();
-        keypw.connect_changed(move |e| {
-            let text = e.text().to_string();
-            with_eap_draft(&h, &ssid, |d| d.key_password = text);
-        });
-    }
-    expander.set_child(Some(&vbox));
-    details.append(&expander);
-}
-
-pub(crate) fn submit_enterprise(h: &UiHandles, ssid: &Ssid, was_saved: bool) {
-    if h.connecting.borrow().contains_key(ssid) {
-        return;
-    }
-    let identity = h
-        .identity_entries
-        .borrow()
-        .get(ssid)
-        .map(|e| e.text().to_string())
-        .filter(|t| !t.trim().is_empty())
-        .or_else(|| h.identity_drafts.borrow().get(ssid).cloned())
-        .unwrap_or_default();
-    let password = h
-        .pw_entries
-        .borrow()
-        .get(ssid)
-        .map(|e| e.text().to_string())
-        .filter(|t| !t.is_empty())
-        .or_else(|| h.pw_drafts.borrow().get(ssid).cloned())
-        .unwrap_or_default();
-    let has_pending = h.pending_secret_paths.borrow().contains_key(ssid);
-    let draft = h.eap_draft(ssid);
-    let options = draft.to_options();
-    let is_tls = options.is_tls();
-    if password.is_empty() && !is_tls {
-        h.errors
-            .borrow_mut()
-            .insert(ssid.clone(), "Enter password".into());
-        request_rebuild(h);
-        return;
-    }
-    if identity.trim().is_empty() && !was_saved && !has_pending && !is_tls {
-        h.errors
-            .borrow_mut()
-            .insert(ssid.clone(), "Enter identity".into());
-        request_rebuild(h);
-        return;
-    }
-    if let Err(problem) = options.validate() {
-        h.errors.borrow_mut().insert(ssid.clone(), problem);
-        request_rebuild(h);
-        return;
-    }
-    h.errors.borrow_mut().remove(ssid);
-    show_error_label(h, ssid, None);
-    let stale_path = h.pending_secret_paths.borrow_mut().remove(ssid);
-    let had_path = stale_path.is_some();
-    let cmd = match stale_path {
-        Some(path) => BackendCmd::ProvideEnterpriseSecret {
-            ssid: ssid.clone(),
-            path,
-            identity: identity.clone(),
-            password: Secret::from(password),
-            options,
-        },
-        None => BackendCmd::ConnectEnterprise {
-            ssid: ssid.clone(),
-            identity,
-            password: Secret::from(password),
-            options,
-        },
-    };
-    mark_connecting(h, ssid, true, !was_saved && !had_path);
-    let mut need_fit = false;
-    if h.cmd_tx.try_send(cmd).is_err() {
-        h.connecting.borrow_mut().remove(ssid);
-        set_row_connecting(h, ssid, false);
-        h.errors
-            .borrow_mut()
-            .insert(ssid.clone(), "Try again".into());
-        need_fit = true;
-    }
-    *h.expanded.borrow_mut() = None;
-    animate_expansion(h, &None);
-    set_row_connecting(h, ssid, true);
-    h.extra_heights.borrow_mut().remove(ssid);
-    (h.grow)(0);
-    if need_fit {
-        (h.fit)();
-    }
-    h.sync_focus();
-}
-
-fn update_connect_sensitivity(h: &UiHandles, ssid: &Ssid, needs_password: bool) {
-    let is_enterprise = h
-        .model
-        .borrow()
-        .aps
-        .iter()
-        .any(|ap| &ap.ssid == ssid && ap.security.is_enterprise());
-    let ready = if is_enterprise && needs_password {
-        let draft = h.eap_draft(ssid);
-        let tls_ready = draft.cert_bytes.is_some() && draft.key_bytes.is_some();
-        let pw = h
-            .pw_drafts
-            .borrow()
-            .get(ssid)
-            .is_some_and(|p| !p.is_empty())
-            || (draft.method.trim().eq_ignore_ascii_case("tls") && tls_ready);
-        let id_ok = h
-            .identity_drafts
-            .borrow()
-            .get(ssid)
-            .is_some_and(|i| !i.trim().is_empty())
-            || h.pending_secret_paths.borrow().contains_key(ssid)
-            || draft.method.trim().eq_ignore_ascii_case("tls");
-        pw && id_ok
-    } else {
-        !needs_password
-            || h.pw_drafts
-                .borrow()
-                .get(ssid)
-                .map(|p| (8..=63).contains(&p.len()))
-                .unwrap_or(false)
-    };
-    if let Some((btn, _, _)) = h.action_btns.borrow().get(ssid) {
-        if h.connecting.borrow().contains_key(ssid) {
-            return;
-        }
-        btn.set_sensitive(ready);
-    }
 }
 
 pub(crate) fn ap_row(
@@ -1484,6 +999,7 @@ pub(crate) fn ap_row(
     let se = set_expanded.clone();
     let h2 = h.clone();
     let click = gtk4::GestureClick::new();
+    click.set_button(1);
     click.connect_pressed(move |_, _, x, y| {
         if h2.connecting.borrow().contains_key(&ssid) {
             return;
@@ -1493,7 +1009,8 @@ pub(crate) fn ap_row(
             let Some(target) = target else { return };
             let mut w: Option<gtk4::Widget> = Some(target);
             while let Some(cur) = w {
-                if cur.is::<gtk4::Button>() || cur.is::<gtk4::Entry>() {
+                if cur.is::<gtk4::Button>() || cur.is::<gtk4::Entry>() || cur.is::<gtk4::DropDown>()
+                {
                     return;
                 }
                 w = cur.parent();
@@ -1726,7 +1243,7 @@ pub(crate) fn ap_row(
         let _ = err_label;
         let l = detail_line("Enterprise network");
         details.append(&l);
-        let entry = enterprise_fields(ap, h, &details);
+        let entry = super::enterprise::enterprise_fields(ap, h, &details);
         let needs_pw =
             !ap.saved || err.is_some() || h.pending_secret_paths.borrow().contains_key(&ap.ssid);
         entry.set_visible(needs_pw);
@@ -1735,18 +1252,23 @@ pub(crate) fn ap_row(
         }
         details.append(&card_actions);
     } else if ap.security.is_wep() {
-        if let Some(e) = err.as_deref() {
-            let el = gtk4::Label::new(Some(e));
-            el.set_halign(gtk4::Align::Start);
-            el.add_css_class("error");
-            el.set_wrap(true);
-            details.append(&el);
-        }
+        let el = gtk4::Label::new(Some(err.as_deref().unwrap_or("")));
+        el.set_halign(gtk4::Align::Start);
+        el.add_css_class("error");
+        el.set_wrap(true);
+        el.set_visible(err.is_some());
+        details.append(&el);
+        h.error_labels
+            .borrow_mut()
+            .insert(ap.ssid.clone(), el.clone());
         let l = gtk4::Label::new(Some("WEP network — configure the key in Network settings"));
         l.set_halign(gtk4::Align::Start);
         l.add_css_class("dim-label");
         l.set_wrap(true);
         details.append(&l);
+        if ap.saved {
+            card_actions.append(&forget_button(ap, h));
+        }
         details.append(&card_actions);
     } else {
         let err_label = {
@@ -1763,9 +1285,9 @@ pub(crate) fn ap_row(
         };
         let show_pw = ap.security.is_secured();
         if show_pw {
-            let entry = password_fields(ap, h, &details, err_label, false);
+            let entry = super::enterprise::password_fields(ap, h, &details, err_label, false);
             entry.set_visible(!ap.saved || err.is_some());
-            register_pw_fields(h, ap, entry);
+            super::enterprise::register_pw_fields(h, ap, entry);
         }
         if ap.saved {
             card_actions.append(&forget_button(ap, h));
@@ -1788,4 +1310,73 @@ pub(crate) fn ap_row(
     row.set_activatable(false);
     row.add_css_class("rnet-row");
     row
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ActiveInfo;
+    use super::scroll_span_ms;
+    use crate::ui::enterprise::{enterprise_connect_ready, enterprise_problem};
+
+    #[test]
+    fn scroll_span_scales_and_caps() {
+        assert_eq!(scroll_span_ms(180, 0.0), 180);
+        assert_eq!(scroll_span_ms(180, 300.0), 180);
+        assert_eq!(scroll_span_ms(180, 600.0), 360);
+        assert_eq!(scroll_span_ms(180, 700.0), 420);
+        assert_eq!(scroll_span_ms(180, 5000.0), 420);
+        assert_eq!(scroll_span_ms(0, 600.0), 0);
+    }
+
+    #[test]
+    fn band_name_uses_bands_ranges() {
+        assert_eq!(ActiveInfo::band_name(0), "");
+        assert_eq!(ActiveInfo::band_name(2399), "");
+        assert_eq!(ActiveInfo::band_name(2400), "2.4 GHz");
+        assert_eq!(ActiveInfo::band_name(4899), "2.4 GHz");
+        assert_eq!(ActiveInfo::band_name(4900), "5 GHz");
+        assert_eq!(ActiveInfo::band_name(5924), "5 GHz");
+        assert_eq!(ActiveInfo::band_name(5925), "6 GHz");
+    }
+
+    #[test]
+    fn password_problem_table() {
+        assert_eq!(
+            crate::ui::enterprise::password_problem("short"),
+            Some(crate::ui::enterprise::MSG_PASSWORD_SHORT)
+        );
+        assert!(crate::ui::enterprise::password_problem(&"a".repeat(63)).is_none());
+        assert_eq!(
+            crate::ui::enterprise::password_problem(&"g".repeat(64)),
+            Some(crate::ui::enterprise::MSG_PASSWORD_LONG)
+        );
+        assert!(crate::ui::enterprise::password_problem(&"ab".repeat(32)).is_none());
+        assert!(crate::ui::enterprise::password_problem(" pass1234").is_some());
+        assert!(crate::ui::enterprise::password_problem("pass1234 ").is_some());
+        assert!(crate::ui::enterprise::password_problem("pass\n1234").is_some());
+        assert!(crate::ui::enterprise::password_problem("pass 1234").is_none());
+    }
+
+    #[test]
+    fn enterprise_ready_matrix() {
+        let r = enterprise_connect_ready;
+        assert!(r(true, false, true, false, false, false));
+        assert!(!r(true, false, false, false, false, false));
+        assert!(r(true, false, false, false, true, false));
+        assert!(r(true, false, false, true, false, false));
+        assert!(!r(false, false, true, false, false, false));
+        assert!(r(false, true, false, false, false, true));
+        assert!(!r(false, false, false, false, false, true));
+        assert!(r(true, false, false, false, false, true));
+    }
+
+    #[test]
+    fn enterprise_problem_table() {
+        assert!(enterprise_problem("user", "pw", false).is_none());
+        assert!(enterprise_problem(&"a".repeat(256), "pw", false).is_some());
+        assert!(enterprise_problem("us\ner", "pw", false).is_some());
+        assert!(enterprise_problem("user", &"a".repeat(256), false).is_some());
+        assert!(enterprise_problem("user", &"a".repeat(256), true).is_none());
+        assert!(enterprise_problem("", "", false).is_none());
+    }
 }

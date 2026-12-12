@@ -4,7 +4,7 @@ use std::sync::Arc;
 use gtk4::prelude::*;
 
 use super::hidden::ensure_hidden_card;
-use super::hotspot::{ensure_hotspot_card, hotspot_shown};
+use super::hotspot::{effective_pending, ensure_hotspot_card, hotspot_shown};
 use super::row::{ActiveInfo, ap_row, expander, section_label, wired_row};
 use super::state::{ActionBtn, UiHandles, structural_change};
 use super::theme::StrengthSetter;
@@ -12,32 +12,23 @@ use super::vpn::vpn_row;
 use crate::nm_client::aps::{Bands, Security};
 use crate::state::{Ap, Model, Ssid};
 
-pub(crate) type ApRowCacheKey = (
-    Security,
-    bool,
-    i32,
-    Bands,
-    Option<u32>,
-    bool,
-    Option<String>,
-    bool,
-);
+pub(crate) type ApRowCacheKey = (Security, bool, Bands, bool, Option<String>, bool, bool);
 
 pub(crate) fn ap_row_cache_key(
     ap: &Ap,
     expanded: bool,
     err: Option<&str>,
     connecting: bool,
+    pending_secret: bool,
 ) -> ApRowCacheKey {
     (
         ap.security,
         ap.saved,
-        ap.priority,
         ap.bands,
-        ap.freq_mhz,
         expanded,
         err.map(str::to_string),
         connecting,
+        pending_secret,
     )
 }
 
@@ -63,7 +54,7 @@ pub(crate) fn merge_ap_sets(
     active: Option<&str>,
     known: &HashMap<Ssid, u8>,
 ) -> Vec<Ap> {
-    if current.is_empty() || fresh.is_empty() {
+    if current.is_empty() {
         return fresh.to_vec();
     }
     let fresh_set: HashSet<&str> = fresh.iter().map(|a| a.ssid.as_str()).collect();
@@ -103,7 +94,7 @@ fn wifi_off_row(h: &UiHandles, airplane: bool) -> gtk4::ListBoxRow {
     holder.set_margin_end(16);
 
     let msg = if airplane {
-        "Wi-Fi is off while Airplane mode is on"
+        "Wi-Fi is off (all networking off)"
     } else {
         "Wi-Fi is off"
     };
@@ -116,7 +107,12 @@ fn wifi_off_row(h: &UiHandles, airplane: bool) -> gtk4::ListBoxRow {
         turn_on.set_halign(gtk4::Align::Center);
         let tx = h.cmd_tx.clone();
         turn_on.connect_clicked(move |_| {
-            let _ = tx.try_send(crate::state::BackendCmd::SetWifi(true));
+            if tx
+                .try_send(crate::state::BackendCmd::SetWifi(true))
+                .is_err()
+            {
+                tracing::warn!("SetWifi command dropped; backend channel unavailable");
+            }
         });
         holder.append(&turn_on);
     }
@@ -129,7 +125,7 @@ fn wifi_off_row(h: &UiHandles, airplane: bool) -> gtk4::ListBoxRow {
 }
 
 pub(crate) fn update_strengths(h: &UiHandles, m: &Model) {
-    let setters = h.strength_setters.borrow();
+    let setters = h.strength_setters.borrow().clone();
     for ap in m.aps.iter() {
         if let Some(set) = setters.get(&ap.ssid) {
             set(ap.strength);
@@ -137,19 +133,32 @@ pub(crate) fn update_strengths(h: &UiHandles, m: &Model) {
     }
 }
 
-pub(crate) fn animate_row_shift(row: &gtk4::ListBoxRow, delta: i32, fade: bool) {
+pub(crate) fn animate_row_shift(
+    h: &UiHandles,
+    ssid: &Ssid,
+    row: &gtk4::ListBoxRow,
+    delta: i32,
+    fade: bool,
+) {
     let span = crate::ui::motion::reveal_ms();
     if span == 0 || delta == 0 {
         return;
     }
+    if let Some((_, prev_id)) = h.shift_ticks.borrow_mut().remove(ssid) {
+        prev_id.remove();
+    }
     if fade {
         row.set_opacity(0.0);
+    } else {
+        row.set_opacity(1.0);
     }
     row.set_margin_top(delta);
     let t0 = crate::ui::motion::now_ms();
     let span_f = span as f64;
     let w = row.clone();
-    w.clone().add_tick_callback(move |_, _| {
+    let h2 = h.clone();
+    let ssid_done = ssid.clone();
+    let id = w.clone().add_tick_callback(move |_, _| {
         let p = ((crate::ui::motion::now_ms() - t0) as f64 / span_f).clamp(0.0, 1.0);
         let eased = crate::ui::motion::ease_out_cubic(p);
         if fade {
@@ -160,16 +169,20 @@ pub(crate) fn animate_row_shift(row: &gtk4::ListBoxRow, delta: i32, fade: bool) 
                 w.set_opacity(1.0);
             }
             w.set_margin_top(0);
+            h2.shift_ticks.borrow_mut().remove(&ssid_done);
             gtk4::glib::ControlFlow::Break
         } else {
             w.set_margin_top((delta as f64 * (1.0 - eased)).round() as i32);
             gtk4::glib::ControlFlow::Continue
         }
     });
+    h.shift_ticks
+        .borrow_mut()
+        .insert(ssid.clone(), (row.clone(), id));
 }
 
 pub(crate) fn reorder_rows(h: &UiHandles, wanted: &[Ssid]) -> bool {
-    let rows = h.rows.borrow();
+    let rows = h.rows.borrow().clone();
     if rows.is_empty() {
         return false;
     }
@@ -224,13 +237,16 @@ pub(crate) fn reorder_rows(h: &UiHandles, wanted: &[Ssid]) -> bool {
         h.list.insert(&reordered[n], *i as i32);
     }
     {
-        let adj = h.scroll.vadjustment();
-        let page = adj.page_size();
-        let (_, natural, _, _) = h
-            .list
-            .measure(gtk4::Orientation::Vertical, h.scroll.width());
-        let max = (natural as f64 - page).max(0.0);
-        adj.set_value(saved_scroll.clamp(adj.lower(), max));
+        let width = h.scroll.width();
+        if width > 0 {
+            let adj = h.scroll.vadjustment();
+            let page = adj.page_size();
+            if page > 0.0 {
+                let (_, natural, _, _) = h.list.measure(gtk4::Orientation::Vertical, width);
+                let max = (natural as f64 - page).max(adj.lower());
+                adj.set_value(saved_scroll.clamp(adj.lower(), max));
+            }
+        }
     }
     for ssid in wanted {
         if let (Some(row), Some(old_y)) = (rows.get(ssid), before.get(ssid))
@@ -238,14 +254,17 @@ pub(crate) fn reorder_rows(h: &UiHandles, wanted: &[Ssid]) -> bool {
         {
             let delta = *old_y - bounds.y().round() as i32;
             if delta != 0 {
-                animate_row_shift(row, delta, false);
+                animate_row_shift(h, ssid, row, delta, false);
             }
         }
     }
-    if let Some(row) = focus
-        && reordered.contains(&row)
+    if let Some(row) = &focus
+        && reordered.contains(row)
     {
         row.grab_focus();
+        if let Some(pos) = wanted.iter().position(|s| rows.get(s) == Some(row)) {
+            h.kb_focus_idx.set(pos as i32);
+        }
     }
     tracing::debug!(moved = reordered.len(), "rows reordered in place");
     true
@@ -255,7 +274,9 @@ fn wanted_order(h: &UiHandles, m: &Model) -> Vec<Ssid> {
     let q = h.query.borrow().clone();
     let v = visible(m, &q);
     let mut out: Vec<Ssid> = Vec::new();
-    if let Some(ap) = v.connected {
+    if let Some(ssid) = v.active {
+        out.push(ssid.into());
+    } else if let Some(ap) = v.connected {
         out.push(ap.ssid.clone());
     }
     out.extend(v.available.iter().map(|ap| ap.ssid.clone()));
@@ -263,13 +284,20 @@ fn wanted_order(h: &UiHandles, m: &Model) -> Vec<Ssid> {
 }
 
 fn ingest(h: &UiHandles, m: Arc<Model>) {
+    h.pending_model.borrow_mut().take();
     h.prune_drafts();
     if let Some(active) = m.active_ssid.as_ref() {
         h.connecting.borrow_mut().remove(active);
         h.pw_attempt.borrow_mut().remove(active);
         h.unsaved_attempt.borrow_mut().remove(active);
         h.pw_drafts.borrow_mut().remove(active);
+        if let Some(id) = h.refresh_intervals.borrow_mut().remove(active) {
+            id.remove();
+        }
         h.identity_drafts.borrow_mut().remove(active);
+        h.eap_drafts.borrow_mut().remove(active);
+        h.errors.borrow_mut().remove(active);
+        h.pending_secret_paths.borrow_mut().remove(active);
     }
     for ap in m.aps.iter() {
         h.last_strengths
@@ -287,7 +315,7 @@ fn ingest(h: &UiHandles, m: Arc<Model>) {
             merge_ap_sets(
                 &cur.aps,
                 &m.aps,
-                cur.active_ssid.as_deref(),
+                m.active_ssid.as_deref().or(cur.active_ssid.as_deref()),
                 &h.last_strengths.borrow(),
             )
         }
@@ -313,23 +341,31 @@ pub(crate) fn apply_model(h: &UiHandles, m: Arc<Model>) {
             && m.wifi_enabled == cur.wifi_enabled
             && m.networking_enabled == cur.networking_enabled
             && m.nm_online == cur.nm_online
+            && h.empty_drops.get() < 3
         {
+            h.empty_drops.set(h.empty_drops.get() + 1);
             tracing::debug!("dropping empty model over populated list");
             return;
         }
+        h.empty_drops.set(0);
+    } else {
+        h.empty_drops.set(0);
     }
     if h.refresh_blocked() {
         *h.pending_model.borrow_mut() = Some(m);
-        let h2 = h.clone();
-        gtk4::glib::timeout_add_local_once(std::time::Duration::from_secs(2), move || {
-            if h2.pending_model.borrow().is_none() || !h2.visible.get() {
-                return;
-            }
-            if h2.refresh_blocked() {
-                h2.force_rebuild.set(true);
-            }
-            request_rebuild(&h2);
-        });
+        if !h.blocked_timeout_pending.replace(true) {
+            let h2 = h.clone();
+            gtk4::glib::timeout_add_local_once(std::time::Duration::from_secs(2), move || {
+                h2.blocked_timeout_pending.set(false);
+                if h2.pending_model.borrow().is_none() || !h2.visible.get() {
+                    return;
+                }
+                if h2.refresh_blocked() && !h2.typing_in_password() {
+                    h2.force_rebuild.set(true);
+                }
+                request_rebuild(&h2);
+            });
+        }
         return;
     }
     if !h.visible.get() {
@@ -342,11 +378,14 @@ pub(crate) fn apply_model(h: &UiHandles, m: Arc<Model>) {
     if structural {
         if old.active_ssid != h.model.borrow().active_ssid {
             let mut fades = h.fade_rows.borrow_mut();
-            if let Some(was) = &old.active_ssid {
+            if let Some(was) = &old.active_ssid
+                && !fades.contains(was)
+            {
                 fades.push(was.clone());
             }
             if let Some(now) = &h.model.borrow().active_ssid
                 && Some(now) != old.active_ssid.as_ref()
+                && !fades.contains(now)
             {
                 fades.push(now.clone());
             }
@@ -356,9 +395,22 @@ pub(crate) fn apply_model(h: &UiHandles, m: Arc<Model>) {
     }
     let now = h.model.borrow().clone();
     update_strengths(h, &now);
-    if crate::ui::motion::now_ms() >= h.anim_until.get() && reorder_rows(h, &wanted_order(h, &now))
-    {
-        h.prune_drafts();
+    if crate::ui::motion::now_ms() >= h.anim_until.get() {
+        if reorder_rows(h, &wanted_order(h, &now)) {
+            h.prune_drafts();
+        }
+    } else {
+        let wait = (h.anim_until.get() - crate::ui::motion::now_ms()).max(0) as u64;
+        let h2 = h.clone();
+        gtk4::glib::timeout_add_local_once(
+            std::time::Duration::from_millis(wait + 30),
+            move || {
+                let now = h2.model.borrow().clone();
+                if reorder_rows(&h2, &wanted_order(&h2, &now)) {
+                    h2.prune_drafts();
+                }
+            },
+        );
     }
 }
 
@@ -388,6 +440,11 @@ pub(crate) fn request_rebuild(h: &UiHandles) {
                         h2.pending_rebuild.set(true);
                         return;
                     }
+                    if crate::ui::motion::now_ms() < h2.anim_until.get() {
+                        h2.pending_rebuild.set(true);
+                        request_rebuild(&h2);
+                        return;
+                    }
                     refresh_list(&h2);
                 },
             );
@@ -403,6 +460,8 @@ pub(crate) fn request_rebuild_coalesced(h: &UiHandles) {
 }
 
 pub(crate) fn reset_rows(h: &UiHandles) {
+    h.kb_focus_idx.set(-1);
+    h.eap_widgets.borrow_mut().clear();
     h.rows.borrow_mut().clear();
     h.revealers.borrow_mut().clear();
     h.chevrons.borrow_mut().clear();
@@ -420,6 +479,17 @@ pub(crate) fn reset_rows(h: &UiHandles) {
 }
 
 pub(crate) fn teardown(h: &UiHandles) {
+    for (_, (_, id)) in h.shift_ticks.borrow_mut().drain() {
+        id.remove();
+    }
+    h.focus_map_pending.borrow_mut().clear();
+    h.pending_model.borrow_mut().take();
+    h.fade_rows.borrow_mut().clear();
+    h.pending_secret_paths.borrow_mut().clear();
+    *h.hidden_pass_entry.borrow_mut() = None;
+    *h.hidden_ssid_entry.borrow_mut() = None;
+    *h.hidden_error_label.borrow_mut() = None;
+    h.hidden_inflight.set(false);
     h.kb_focus_idx.set(-1);
     h.row_cache.borrow_mut().clear();
     reset_rows(h);
@@ -432,6 +502,10 @@ pub(crate) fn teardown(h: &UiHandles) {
     *h.hotspot_card.borrow_mut() = None;
     h.hotspot_expanded.set(false);
     h.hotspot_closing.set(false);
+    *h.hotspot_ssid.borrow_mut() = String::new();
+    *h.hotspot_psk.borrow_mut() = crate::state::Secret::from("");
+    h.hotspot_ssid_dirty.set(false);
+    h.hotspot_psk_dirty.set(false);
     h.hidden_entries.borrow_mut().clear();
     h.pw_hovered.set(false);
     h.was_editing.set(false);
@@ -444,7 +518,6 @@ pub(crate) fn schedule_teardown(h: &UiHandles) {
     gtk4::glib::timeout_add_local_once(std::time::Duration::from_millis(350), move || {
         if !h.visible.get() {
             teardown(&h);
-            super::placement::trim_memory();
         }
     });
 }
@@ -468,6 +541,9 @@ pub(crate) fn restore_focus(h: &UiHandles) {
         super::row::ensure_expanded_visible(h, ssid);
         return;
     }
+    if !h.focus_map_pending.borrow_mut().insert(ssid.clone()) {
+        return;
+    }
     let done = std::cell::Cell::new(false);
     let h2 = h.clone();
     let ssid_owned = ssid.clone();
@@ -476,6 +552,7 @@ pub(crate) fn restore_focus(h: &UiHandles) {
             return;
         }
         done.set(true);
+        h2.focus_map_pending.borrow_mut().remove(&ssid_owned);
         super::row::grab_focus_keep_scroll(&h2, w.upcast_ref());
         super::row::ensure_expanded_visible(&h2, &ssid_owned);
     });
@@ -515,15 +592,15 @@ pub(crate) fn refresh_list(h: &UiHandles) {
         h.pending_rebuild.set(true);
         return;
     }
-    h.force_rebuild.set(false);
-
     if h.in_refresh.get() {
         h.pending_rebuild.set(true);
         return;
     }
+    h.force_rebuild.set(false);
     h.in_refresh.set(true);
     h.pending_rebuild.set(false);
-    if let Some(m) = h.pending_model.borrow_mut().take() {
+    let pending = h.pending_model.borrow_mut().take();
+    if let Some(m) = pending {
         ingest(h, m);
     }
     let focus_target = h.focus_ssid.borrow().clone();
@@ -537,18 +614,19 @@ pub(crate) fn refresh_list(h: &UiHandles) {
 
     let m = h.model.borrow().clone();
     let q = h.query.borrow().clone();
-    let exp = h.expanded.borrow().clone();
-    let errs = h.errors.borrow();
+    let mut exp = h.expanded.borrow().clone();
+    let errs = h.errors.borrow().clone();
     let v = visible(&m, &q);
-    if let Some(exp_ssid) = &exp {
-        let still_visible = v.connected.map(|a| &a.ssid) == Some(exp_ssid)
-            || v.available.iter().any(|a| &a.ssid == exp_ssid);
+    if let Some(exp_ssid) = exp.clone() {
+        let still_visible = v.connected.map(|a| &a.ssid) == Some(&exp_ssid)
+            || v.available.iter().any(|a| a.ssid == exp_ssid);
         if !still_visible {
+            exp = None;
             *h.expanded.borrow_mut() = None;
-            if h.focus_ssid.borrow().as_ref() == Some(exp_ssid) {
+            if h.focus_ssid.borrow().as_ref() == Some(&exp_ssid) {
                 h.focus_ssid.borrow_mut().take();
             }
-            h.extra_heights.borrow_mut().remove(exp_ssid);
+            h.extra_heights.borrow_mut().remove(&exp_ssid);
         }
     }
     {
@@ -594,11 +672,16 @@ pub(crate) fn refresh_list(h: &UiHandles) {
     }
     if hotspot_shown(h) {
         let (rev, row) = ensure_hotspot_card(h);
-        let show = h.hotspot_expanded.get()
-            || UiHandles::hotspot_active(&h.model.borrow())
-            || h.hotspot_error.borrow().is_some();
-        rev.set_reveal_child(show);
         h.list.append(&row);
+        let rev = rev.clone();
+        let h2 = h.clone();
+        gtk4::glib::idle_add_local_once(move || {
+            let show = h2.hotspot_expanded.get()
+                || effective_pending(&h2) != 0
+                || UiHandles::hotspot_active(&h2.model.borrow())
+                || h2.hotspot_error.borrow().is_some();
+            rev.set_reveal_child(show);
+        });
     }
 
     if let Some(ssid) = v.active {
@@ -610,7 +693,12 @@ pub(crate) fn refresh_list(h: &UiHandles) {
         let synthetic = Ap {
             ssid: ssid.into(),
             strength,
-            security: crate::nm_client::aps::Security::Wpa,
+            security: m
+                .aps
+                .iter()
+                .find(|a| a.ssid.as_str() == ssid)
+                .map(|a| a.security)
+                .unwrap_or(crate::nm_client::aps::Security::Open),
             freq_mhz: None,
             bands: v
                 .connected
@@ -682,7 +770,13 @@ pub(crate) fn refresh_list(h: &UiHandles) {
             let is_exp = exp.as_deref() == Some(ap.ssid.as_str());
             let err = errs.get(&ap.ssid).cloned();
             let connecting = h.connecting.borrow().contains_key(&ap.ssid);
-            let key = ap_row_cache_key(ap, is_exp, err.as_deref(), connecting);
+            let key = ap_row_cache_key(
+                ap,
+                is_exp,
+                err.as_deref(),
+                connecting,
+                h.pending_secret_paths.borrow().contains_key(&ap.ssid),
+            );
             let cached = h
                 .row_cache
                 .borrow()
@@ -729,6 +823,7 @@ pub(crate) fn refresh_list(h: &UiHandles) {
                 h.strength_setters
                     .borrow_mut()
                     .insert(ap.ssid.clone(), c.strength_setter.clone());
+                (c.strength_setter)(ap.strength);
                 h.list.append(&c.row);
             } else {
                 let row = ap_row(ap, false, ActiveInfo::none(), is_exp, err, h, se.clone());
@@ -850,6 +945,7 @@ pub(crate) fn refresh_list(h: &UiHandles) {
                     .measure(gtk4::Orientation::Vertical, h.scroll.width())
                     .1
                     .max(0);
+                h.hidden_extra.set(extra);
                 (h.grow)(extra);
             }
         } else if h.hotspot_expanded.get() {
@@ -864,6 +960,7 @@ pub(crate) fn refresh_list(h: &UiHandles) {
                     .measure(gtk4::Orientation::Vertical, h.scroll.width())
                     .1
                     .max(0);
+                h.hotspot_extra.set(extra);
                 (h.grow)(extra);
             }
         }
@@ -872,7 +969,7 @@ pub(crate) fn refresh_list(h: &UiHandles) {
     if crate::ui::motion::reveal_ms() > 0 {
         for ssid in &fades {
             if let Some(row) = h.rows.borrow().get(ssid).cloned() {
-                animate_row_shift(&row, -28, true);
+                animate_row_shift(h, ssid, &row, -28, true);
             }
         }
     }
@@ -902,8 +999,8 @@ mod tests {
         let a = ap("Home", 40);
         let b = ap("Home", 90);
         assert_eq!(
-            ap_row_cache_key(&a, false, None, false),
-            ap_row_cache_key(&b, false, None, false)
+            ap_row_cache_key(&a, false, None, false, false),
+            ap_row_cache_key(&b, false, None, false, false)
         );
     }
 
@@ -915,24 +1012,24 @@ mod tests {
         let mut secured = a.clone();
         secured.security = Security::Enterprise;
         assert_ne!(
-            ap_row_cache_key(&a, false, None, false),
-            ap_row_cache_key(&banded, false, None, false)
+            ap_row_cache_key(&a, false, None, false, false),
+            ap_row_cache_key(&banded, false, None, false, false)
         );
         assert_ne!(
-            ap_row_cache_key(&a, false, None, false),
-            ap_row_cache_key(&secured, false, None, false)
+            ap_row_cache_key(&a, false, None, false, false),
+            ap_row_cache_key(&secured, false, None, false, false)
         );
         assert_ne!(
-            ap_row_cache_key(&a, false, None, false),
-            ap_row_cache_key(&a, true, None, false)
+            ap_row_cache_key(&a, false, None, false, false),
+            ap_row_cache_key(&a, true, None, false, false)
         );
         assert_ne!(
-            ap_row_cache_key(&a, false, None, false),
-            ap_row_cache_key(&a, false, Some("bad"), false)
+            ap_row_cache_key(&a, false, None, false, false),
+            ap_row_cache_key(&a, false, Some("bad"), false, false)
         );
         assert_ne!(
-            ap_row_cache_key(&a, false, None, false),
-            ap_row_cache_key(&a, false, None, true)
+            ap_row_cache_key(&a, false, None, false, false),
+            ap_row_cache_key(&a, false, None, true, false)
         );
     }
 
@@ -1035,7 +1132,7 @@ mod tests {
                     .iter()
                     .enumerate()
                     .map(|(i, n)| Ap {
-                        strength: 80 - i as u8,
+                        strength: 80u8.saturating_sub(i as u8),
                         ..ap(n, 0)
                     })
                     .collect::<Vec<_>>(),
@@ -1101,10 +1198,12 @@ mod tests {
     fn an_active_hotspot_hides_the_connected_section() {
         let mut m = model_with_active(&["Cafe", "Work"], Some("Cafe"));
         m.hotspot = Some(crate::state::HotspotInfo {
+            secured: true,
             ssid: "Cafe".into(),
             psk: None,
             active: true,
             shared_radio: false,
+            pending: 0,
         });
         let v = visible(&m, "");
         assert!(v.active.is_none());
@@ -1118,5 +1217,76 @@ mod tests {
         assert_eq!(v.connected, None);
         assert_eq!(v.available.len(), 1);
         assert_eq!(v.available[0].ssid, "Work");
+    }
+
+    #[test]
+    fn cache_key_ignores_priority_and_freq_only_changes() {
+        let a = ap("Home", 40);
+        let mut prioritized = a.clone();
+        prioritized.priority = 90;
+        prioritized.freq_mhz = Some(5180);
+        assert_eq!(
+            ap_row_cache_key(&a, false, None, false, false),
+            ap_row_cache_key(&prioritized, false, None, false, false)
+        );
+    }
+
+    #[test]
+    fn cache_key_changes_when_pending_secret_appears() {
+        let a = ap("Home", 40);
+        assert_ne!(
+            ap_row_cache_key(&a, false, None, false, false),
+            ap_row_cache_key(&a, false, None, false, true)
+        );
+    }
+
+    #[test]
+    fn merge_keeps_active_with_empty_fresh_set() {
+        let current = vec![ap("Home", 60), ap("Cafe", 40)];
+        let out = merge_ap_sets(&current, &[], Some("Cafe"), &known());
+        assert_eq!(ssids(&out), vec!["Cafe"]);
+    }
+
+    #[test]
+    fn merge_keeps_newly_active_ap_absent_from_fresh() {
+        let current = vec![ap("Home", 60), ap("Cafe", 40)];
+        let fresh = vec![ap("Home", 70)];
+        let out = merge_ap_sets(&current, &fresh, Some("Cafe"), &known());
+        assert!(ssids(&out).contains(&"Cafe"));
+    }
+
+    #[test]
+    fn band_change_is_structural() {
+        let names = ["Home", "Cafe"];
+        let old = model_with_active(&names, Some("Home"));
+        let mut new_aps: Vec<Ap> = old.aps.to_vec();
+        new_aps[1].bands = Bands::B5G;
+        let new = Model {
+            aps: Arc::from(new_aps),
+            ..model_with_active(&names, Some("Home"))
+        };
+        assert!(structural_change(&old, &new));
+    }
+
+    #[test]
+    fn dns_change_is_structural() {
+        let names = ["Home", "Cafe"];
+        let old = model_with_active(&names, Some("Home"));
+        let mut new = model_with_active(&names, Some("Home"));
+        new.active_dns = vec!["1.1.1.1".to_string()];
+        assert!(structural_change(&old, &new));
+    }
+
+    #[test]
+    fn vpn_change_is_structural() {
+        let names = ["Home", "Cafe"];
+        let old = model_with_active(&names, Some("Home"));
+        let mut new = model_with_active(&names, Some("Home"));
+        new.vpn_connections = Arc::from(vec![crate::state::VpnConnection {
+            id: "wg0".to_string(),
+            active: true,
+            path: "/org/freedesktop/NetworkManager/ActiveConnection/1".to_string(),
+        }]);
+        assert!(structural_change(&old, &new));
     }
 }

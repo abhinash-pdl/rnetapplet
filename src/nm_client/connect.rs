@@ -1,250 +1,22 @@
 use super::NmClient;
+pub use super::profile_shape::validate_eap_password;
 use super::uncached_proxy;
-use crate::secret_agent::SecretStore;
-use crate::state::{MSG_FAILED, MSG_WRONG_PASSWORD, ModelRx, Secret, Ssid, UiEvent};
+use crate::secret_agent::{SETTING_802_1X, SETTING_WIRELESS_SECURITY, SecretStore};
+use crate::state::{
+    MSG_FAILED, MSG_WRONG_ENTERPRISE, MSG_WRONG_PASSWORD, ModelRx, Secret, Ssid, UiEvent,
+};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use zbus::zvariant::{OwnedObjectPath, Value};
-pub fn open_profile<'a>(ssid: &'a str) -> HashMap<&'a str, HashMap<&'a str, Value<'a>>> {
-    let mut outer: HashMap<&str, HashMap<&str, Value>> = HashMap::new();
-    let mut connection = HashMap::new();
-    connection.insert("id", Value::new(ssid));
-    connection.insert("type", Value::new("802-11-wireless"));
-    connection.insert("autoconnect", Value::new(true));
-    outer.insert("connection", connection);
-    let mut wireless = HashMap::new();
-    wireless.insert("ssid", Value::new(ssid.as_bytes()));
-    wireless.insert("mode", Value::new("infrastructure"));
-    outer.insert("802-11-wireless", wireless);
-    let mut ipv4 = HashMap::new();
-    ipv4.insert("method", Value::new("auto"));
-    outer.insert("ipv4", ipv4);
-    let mut ipv6 = HashMap::new();
-    ipv6.insert("method", Value::new("auto"));
-    outer.insert("ipv6", ipv6);
-    outer
-}
-pub fn secure_profile<'a>(
-    ssid: &'a str,
-    psk: &'a str,
-) -> HashMap<&'a str, HashMap<&'a str, Value<'a>>> {
-    let mut outer = open_profile(ssid);
-    let mut sec = HashMap::new();
-    sec.insert("key-mgmt", Value::new("wpa-psk"));
-    sec.insert("psk", Value::new(psk));
-    outer.insert("802-11-wireless-security", sec);
-    outer
-}
-pub fn enterprise_profile<'a>(
-    ssid: &'a str,
-    identity: &'a str,
-    password: &'a str,
-    opts: &'a crate::state::EnterpriseOptions,
-) -> HashMap<&'a str, HashMap<&'a str, Value<'a>>> {
-    let mut outer = open_profile(ssid);
-    let mut sec = HashMap::new();
-    sec.insert("key-mgmt", Value::new("wpa-eap"));
-    outer.insert("802-11-wireless-security", sec);
-    let method: &'a str = match opts.method.trim().to_ascii_lowercase().as_str() {
-        "ttls" => "ttls",
-        "tls" => "tls",
-        "fast" => "fast",
-        _ => "peap",
-    };
-    let mut eap = HashMap::new();
-    eap.insert("eap", Value::new(vec![method]));
-    if !opts.is_tls() {
-        eap.insert(
-            "phase2-auth",
-            Value::new(if opts.phase2_auth.trim().is_empty() {
-                "mschapv2"
-            } else {
-                opts.phase2_auth.trim()
-            }),
-        );
-    }
-    if !identity.trim().is_empty() {
-        eap.insert("identity", Value::new(identity.trim()));
-    }
-    if !password.is_empty() {
-        eap.insert("password", Value::new(password));
-    }
-    if !opts.anonymous_identity.trim().is_empty() {
-        eap.insert(
-            "anonymous-identity",
-            Value::new(opts.anonymous_identity.trim()),
-        );
-    }
-    if !opts.domain_suffix.trim().is_empty() {
-        eap.insert("domain-suffix-match", Value::new(opts.domain_suffix.trim()));
-    }
-    match opts.ca_mode {
-        1 => {
-            eap.insert("system-ca-certs", Value::new(false));
-        }
-        2 => {
-            if let Some(bytes) = &opts.ca_cert {
-                eap.insert("ca-cert", Value::new(bytes.clone()));
-            }
-            eap.insert("system-ca-certs", Value::new(false));
-        }
-        _ => {}
-    }
-    if opts.is_tls() {
-        if let Some(bytes) = &opts.client_cert {
-            eap.insert("client-cert", Value::new(bytes.clone()));
-        }
-        if let Some(bytes) = &opts.private_key {
-            eap.insert("private-key", Value::new(bytes.clone()));
-        }
-        if !opts.private_key_password.as_str().is_empty() {
-            eap.insert(
-                "private-key-password",
-                Value::new(opts.private_key_password.as_str()),
-            );
-        }
-    }
-    outer.insert("802-1x", eap);
-    outer
-}
-
-pub fn validate_eap_password(password: &str) -> Result<()> {
-    if password.is_empty() {
-        anyhow::bail!("password is required");
-    }
-    if password.len() > 255 {
-        anyhow::bail!("password is too long");
-    }
-    if password.chars().any(|c| c.is_control()) {
-        anyhow::bail!("password cannot contain control characters");
-    }
-    Ok(())
-}
-
-pub fn validate_identity(identity: &str) -> Result<()> {
-    let identity = identity.trim();
-    if identity.is_empty() {
-        anyhow::bail!("identity is required");
-    }
-    if identity.len() > 255 || identity.chars().any(|c| c.is_control()) {
-        anyhow::bail!("identity is invalid");
-    }
-    Ok(())
-}
-
-pub fn apply_eap_settings(
-    map: &mut HashMap<String, HashMap<String, zbus::zvariant::OwnedValue>>,
-    identity: &str,
-    password: Option<&str>,
-    opts: &crate::state::EnterpriseOptions,
-    hidden: bool,
-) {
-    let encode =
-        |v: Value<'_>| zbus::zvariant::OwnedValue::try_from(v).expect("profile value encodes");
-    let sec = map
-        .entry("802-11-wireless-security".to_string())
-        .or_default();
-    sec.insert("key-mgmt".to_string(), encode(Value::new("wpa-eap")));
-    sec.remove("psk");
-    if hidden {
-        let wireless = map.entry("802-11-wireless".to_string()).or_default();
-        wireless.insert("hidden".to_string(), encode(Value::new(true)));
-    }
-    let eap = map.entry("802-1x".to_string()).or_default();
-    for stale in [
-        "anonymous-identity",
-        "domain-suffix-match",
-        "ca-cert",
-        "client-cert",
-        "private-key",
-        "private-key-password",
-        "system-ca-certs",
-        "phase2-auth",
-    ] {
-        eap.remove(stale);
-    }
-    let method = opts.method.trim().to_lowercase();
-    eap.insert("eap".to_string(), encode(Value::new(vec![method.as_str()])));
-    if !opts.is_tls() {
-        eap.insert(
-            "phase2-auth".to_string(),
-            encode(Value::new(if opts.phase2_auth.trim().is_empty() {
-                "mschapv2"
-            } else {
-                opts.phase2_auth.trim()
-            })),
-        );
-    }
-    if !identity.trim().is_empty() {
-        eap.insert("identity".to_string(), encode(Value::new(identity.trim())));
-    }
-    if let Some(pw) = password
-        && !pw.is_empty()
-    {
-        eap.insert("password".to_string(), encode(Value::new(pw)));
-    }
-    if !opts.anonymous_identity.trim().is_empty() {
-        eap.insert(
-            "anonymous-identity".to_string(),
-            encode(Value::new(opts.anonymous_identity.trim())),
-        );
-    }
-    if !opts.domain_suffix.trim().is_empty() {
-        eap.insert(
-            "domain-suffix-match".to_string(),
-            encode(Value::new(opts.domain_suffix.trim())),
-        );
-    }
-    match opts.ca_mode {
-        1 => {
-            eap.insert("system-ca-certs".to_string(), encode(Value::new(false)));
-        }
-        2 => {
-            if let Some(bytes) = &opts.ca_cert {
-                eap.insert("ca-cert".to_string(), encode(Value::new(bytes.clone())));
-            }
-            eap.insert("system-ca-certs".to_string(), encode(Value::new(false)));
-        }
-        _ => {}
-    }
-    if opts.is_tls() {
-        if let Some(bytes) = &opts.client_cert {
-            eap.insert("client-cert".to_string(), encode(Value::new(bytes.clone())));
-        }
-        if let Some(bytes) = &opts.private_key {
-            eap.insert("private-key".to_string(), encode(Value::new(bytes.clone())));
-        }
-        if !opts.private_key_password.as_str().is_empty() {
-            eap.insert(
-                "private-key-password".to_string(),
-                encode(Value::new(opts.private_key_password.as_str())),
-            );
-        }
-    }
-}
-
-pub fn hidden_profile<'a>(
-    ssid: &'a str,
-    psk: &'a str,
-) -> HashMap<&'a str, HashMap<&'a str, Value<'a>>> {
-    let mut outer = if psk.is_empty() {
-        open_profile(ssid)
-    } else {
-        secure_profile(ssid, psk)
-    };
-    if let Some(wireless) = outer.get_mut("802-11-wireless") {
-        wireless.insert("hidden", Value::new(true));
-    }
-    outer
-}
 pub(crate) fn root_path() -> Result<OwnedObjectPath> {
     OwnedObjectPath::try_from("/").context("static root object path")
 }
 pub fn validate_psk(psk: &str) -> Result<()> {
-    if !(8..=63).contains(&psk.len()) {
+    let hex64 = psk.len() == 64 && psk.bytes().all(|b| b.is_ascii_hexdigit());
+    if !hex64 && !(8..=63).contains(&psk.len()) {
         anyhow::bail!("password must be 8-63 characters");
     }
     if psk.chars().any(|c| c.is_control()) || psk.trim_start() != psk || psk.trim_end() != psk {
@@ -256,7 +28,9 @@ pub struct ConnectOutcome {
     pub active: OwnedObjectPath,
     pub created: Option<OwnedObjectPath>,
     pub commit: Option<OwnedObjectPath>,
+    pub commit_eap: bool,
     pub persist_on_success: bool,
+    pub rollback: Option<(OwnedObjectPath, super::profiles::SettingsMap)>,
 }
 pub struct PrevWifi {
     pub profile: zbus::zvariant::OwnedObjectPath,
@@ -281,20 +55,30 @@ async fn active_reason(conn: &zbus::Connection, path: &OwnedObjectPath) -> Optio
     all.get("Reason").and_then(|v| u32::try_from(v).ok())
 }
 
-fn reason_message(reason: Option<u32>, wrong_password: bool) -> Option<String> {
+fn reason_message(reason: Option<u32>, wrong_password: bool, enterprise: bool) -> Option<String> {
+    let wrong = if enterprise {
+        MSG_WRONG_ENTERPRISE
+    } else {
+        MSG_WRONG_PASSWORD
+    };
     if wrong_password {
-        return Some(MSG_WRONG_PASSWORD.into());
+        return Some(wrong.into());
     }
     match reason {
-        Some(10) => Some(MSG_WRONG_PASSWORD.into()),
+        Some(10) => Some(wrong.into()),
         Some(9) => Some("Password required".into()),
-        Some(6) => Some("Connection timed out".into()),
+        Some(6) | Some(7) => Some("Connection timed out".into()),
         Some(5) => Some("Couldn't get an IP address".into()),
         Some(8) => Some("Couldn't start network service".into()),
-        Some(11) | Some(12) => Some("Connection disappeared; try again".into()),
+        Some(11) => Some("Connection disappeared; try again".into()),
+        Some(12) => Some("A required service or dependency failed".into()),
         Some(2) => None,
         _ => Some(MSG_FAILED.into()),
     }
+}
+
+fn rollback_target(prev: Option<PrevWifi>, target: &Ssid) -> Option<PrevWifi> {
+    prev.filter(|p| p.ssid.as_str() != target.as_str())
 }
 
 const WATCH_POLL: Duration = Duration::from_millis(400);
@@ -372,7 +156,13 @@ impl NmClient {
             .await
             .inspect_err(|e| tracing::warn!(ssid, "AddConnectionUnsaved failed: {e:#}"))?;
         if let Some(psk) = psk {
-            secrets.provide(&conn.to_string(), psk.to_string()).await;
+            secrets
+                .provide(
+                    &conn.to_string(),
+                    SETTING_WIRELESS_SECURITY,
+                    Secret::from(psk),
+                )
+                .await;
         }
         match self.activate_profile(&wifi, &conn, ap).await {
             Ok(active) => {
@@ -382,10 +172,17 @@ impl NmClient {
                     created: Some(conn),
                     commit: None,
                     persist_on_success: true,
+                    commit_eap: false,
+                    rollback: None,
                 })
             }
             Err(e) => {
-                let _ = self.delete_profile(&conn).await;
+                if psk.is_some() {
+                    secrets.forget_path(&conn.to_string()).await;
+                }
+                if let Err(de) = self.delete_profile(&conn).await {
+                    tracing::warn!(ssid, %conn, "could not remove failed unsaved profile: {de:#}");
+                }
                 Err(e)
             }
         }
@@ -396,21 +193,24 @@ impl NmClient {
             .await?
             .context("no Wi-Fi device found")?;
         if let Some(profile) = super::saved_profile_path(self.system_conn(), ssid).await? {
-            let secured = super::get_settings(self.system_conn(), &profile)
-                .await
-                .is_some_and(|map| map.contains_key("802-11-wireless-security"));
-            if !secured {
-                let ap = self.ap_path_for_ssid(&wifi, ssid).await?;
-                let active = self.activate_profile(&wifi, &profile, &ap).await?;
-                return Ok(ConnectOutcome {
-                    active,
-                    created: None,
-                    commit: None,
-                    persist_on_success: false,
-                });
+            let Some(map) = super::get_settings(self.system_conn(), &profile).await else {
+                anyhow::bail!("could not read the saved profile");
+            };
+            if map.contains_key("802-11-wireless-security") {
+                anyhow::bail!("saved network is secured; enter its password");
             }
+            let ap = self.ap_path_for_ssid(&wifi, ssid).await?;
+            let active = self.activate_profile(&wifi, &profile, &ap).await?;
+            return Ok(ConnectOutcome {
+                active,
+                created: None,
+                commit: None,
+                commit_eap: false,
+                persist_on_success: false,
+                rollback: None,
+            });
         }
-        let mut profile = open_profile(ssid);
+        let mut profile = super::profile_shape::open_profile(ssid);
         if let Some(conn) = profile.get_mut("connection") {
             conn.insert("autoconnect", Value::new(false));
         }
@@ -436,10 +236,14 @@ impl NmClient {
                     created: Some(conn),
                     commit: None,
                     persist_on_success: false,
+                    commit_eap: false,
+                    rollback: None,
                 })
             }
             Err(e) => {
-                let _ = self.delete_profile(&conn).await;
+                if let Err(de) = self.delete_profile(&conn).await {
+                    tracing::warn!(ssid, %conn, "could not remove failed unsaved profile: {de:#}");
+                }
                 Err(e)
             }
         }
@@ -457,18 +261,29 @@ impl NmClient {
             .context("no Wi-Fi device found")?;
         if let Some(profile) = super::saved_profile_path(self.system_conn(), ssid).await? {
             secrets.clear_served(&profile.to_string()).await;
-            secrets.provide(&profile.to_string(), psk.to_string()).await;
+            secrets
+                .provide(&profile.to_string(), SETTING_WIRELESS_SECURITY, psk.clone())
+                .await;
             let ap = self.ap_path_for_ssid(&wifi, ssid).await?;
-            let active = self.activate_profile(&wifi, &profile, &ap).await?;
+            self.dispose_stuck_for_profile(&profile).await;
+            let active = match self.activate_profile(&wifi, &profile, &ap).await {
+                Ok(active) => active,
+                Err(e) => {
+                    secrets.forget_path(&profile.to_string()).await;
+                    return Err(e);
+                }
+            };
             return Ok(ConnectOutcome {
                 active,
                 created: None,
                 commit: Some(profile),
                 persist_on_success: false,
+                commit_eap: false,
+                rollback: None,
             });
         }
         let ap = self.ap_path_for_ssid(&wifi, ssid).await?;
-        let profile = secure_profile(ssid, psk.as_str());
+        let profile = super::profile_shape::secure_profile(ssid, psk.as_str());
         self.activate_new_profile(ssid, profile, &ap, Some(psk.as_str()), secrets)
             .await
     }
@@ -483,7 +298,7 @@ impl NmClient {
     ) -> Result<ConnectOutcome> {
         if enterprise {
             return self
-                .connect_enterprise_inner(ssid, identity, psk, options, secrets, true)
+                .connect_enterprise_inner(ssid, identity, psk, Some(options), secrets, true)
                 .await;
         }
         if !psk.is_empty() {
@@ -499,18 +314,29 @@ impl NmClient {
                 None
             } else {
                 secrets.clear_served(&profile.to_string()).await;
-                secrets.provide(&profile.to_string(), psk.to_string()).await;
+                secrets
+                    .provide(&profile.to_string(), SETTING_WIRELESS_SECURITY, psk.clone())
+                    .await;
                 Some(profile.clone())
             };
-            let active = self.activate_profile(&wifi, &profile, &root).await?;
+            self.dispose_stuck_for_profile(&profile).await;
+            let active = match self.activate_profile(&wifi, &profile, &root).await {
+                Ok(active) => active,
+                Err(e) => {
+                    secrets.forget_path(&profile.to_string()).await;
+                    return Err(e);
+                }
+            };
             return Ok(ConnectOutcome {
                 active,
                 created: None,
                 commit,
                 persist_on_success: false,
+                commit_eap: false,
+                rollback: None,
             });
         }
-        let mut profile = hidden_profile(ssid, psk.as_str());
+        let mut profile = super::profile_shape::hidden_profile(ssid, psk.as_str());
         if psk.is_empty()
             && let Some(conn) = profile.get_mut("connection")
         {
@@ -522,7 +348,9 @@ impl NmClient {
             .await
             .inspect_err(|e| tracing::warn!(ssid, "AddConnectionUnsaved failed: {e:#}"))?;
         if !psk.is_empty() {
-            secrets.provide(&conn.to_string(), psk.to_string()).await;
+            secrets
+                .provide(&conn.to_string(), SETTING_WIRELESS_SECURITY, psk.clone())
+                .await;
         }
         match self.activate_profile(&wifi, &conn, &root).await {
             Ok(active) => {
@@ -532,24 +360,23 @@ impl NmClient {
                     created: Some(conn),
                     commit: None,
                     persist_on_success: !psk.is_empty(),
+                    commit_eap: false,
+                    rollback: None,
                 })
             }
             Err(e) => {
-                let _ = self.delete_profile(&conn).await;
+                if let Err(de) = self.delete_profile(&conn).await {
+                    tracing::warn!(ssid, %conn, "could not remove failed unsaved profile: {de:#}");
+                }
                 Err(e)
             }
         }
     }
-    pub async fn update_eap_profile(
+    async fn push_profile_settings(
         &self,
         profile: &OwnedObjectPath,
-        identity: &str,
-        options: &crate::state::EnterpriseOptions,
-        hidden: bool,
+        map: &super::profiles::SettingsMap,
     ) -> Result<()> {
-        if !identity.trim().is_empty() {
-            validate_identity(identity)?;
-        }
         let Some(proxy) = uncached_proxy!(
             rusty_network_manager::SettingsConnectionProxy,
             self.system_conn(),
@@ -557,15 +384,8 @@ impl NmClient {
         ) else {
             anyhow::bail!("could not open the saved profile");
         };
-        let mut map = super::get_settings(self.system_conn(), profile)
-            .await
-            .context("could not read the saved profile")?;
-        if !map.contains_key("connection") {
-            anyhow::bail!("saved profile has no connection group; refusing to rewrite it");
-        }
-        apply_eap_settings(&mut map, identity.trim(), None, options, hidden);
         let mut full: HashMap<&str, HashMap<&str, Value>> = HashMap::new();
-        for (group, values) in &map {
+        for (group, values) in map {
             let mut row: HashMap<&str, Value> = HashMap::new();
             for (key, value) in values {
                 row.insert(
@@ -577,7 +397,60 @@ impl NmClient {
         }
         proxy.update(full).await?;
         self.drop_profile_cache().await;
+        Ok(())
+    }
+
+    pub async fn restore_profile_settings(
+        &self,
+        profile: &OwnedObjectPath,
+        map: &super::profiles::SettingsMap,
+    ) -> Result<()> {
+        self.push_profile_settings(profile, map).await?;
+        tracing::info!(%profile, "saved profile settings restored after failed activation");
+        Ok(())
+    }
+
+    pub async fn update_eap_profile(
+        &self,
+        profile: &OwnedObjectPath,
+        identity: &str,
+        options: &crate::state::EnterpriseOptions,
+        hidden: bool,
+    ) -> Result<super::profiles::SettingsMap> {
+        if !identity.trim().is_empty() {
+            super::profile_shape::validate_identity(identity)?;
+        }
+        let mut map = super::get_settings(self.system_conn(), profile)
+            .await
+            .context("could not read the saved profile")?;
+        if !map.contains_key("connection") {
+            anyhow::bail!("saved profile has no connection group; refusing to rewrite it");
+        }
+        let previous = map.clone();
+        super::profile_shape::apply_eap_settings(&mut map, identity.trim(), None, options, hidden)?;
+        self.push_profile_settings(profile, &map).await?;
         tracing::info!(%profile, "saved profile set to enterprise");
+        Ok(previous)
+    }
+
+    pub async fn update_eap_password(
+        &self,
+        profile: &OwnedObjectPath,
+        password: &str,
+    ) -> Result<()> {
+        let mut map = super::get_settings(self.system_conn(), profile)
+            .await
+            .context("could not read the saved profile")?;
+        if !map.contains_key("connection") {
+            anyhow::bail!("saved profile has no connection group; refusing to rewrite it");
+        }
+        let new_secret = zbus::zvariant::OwnedValue::try_from(Value::new(password))
+            .context("could not encode the new password")?;
+        map.entry("802-1x".to_string())
+            .or_default()
+            .insert("password".to_string(), new_secret);
+        self.push_profile_settings(profile, &map).await?;
+        tracing::info!(%profile, "saved profile enterprise password updated");
         Ok(())
     }
 
@@ -586,7 +459,7 @@ impl NmClient {
         ssid: &str,
         identity: &str,
         password: Secret,
-        options: &crate::state::EnterpriseOptions,
+        options: Option<&crate::state::EnterpriseOptions>,
         secrets: &SecretStore,
     ) -> Result<ConnectOutcome> {
         self.connect_enterprise_inner(ssid, identity, password, options, secrets, false)
@@ -598,29 +471,36 @@ impl NmClient {
         ssid: &str,
         identity: &str,
         password: Secret,
-        options: &crate::state::EnterpriseOptions,
+        options: Option<&crate::state::EnterpriseOptions>,
         secrets: &SecretStore,
         hidden: bool,
     ) -> Result<ConnectOutcome> {
-        options.validate().map_err(|e| anyhow::anyhow!(e))?;
-        if !options.is_tls() {
-            validate_eap_password(password.as_str())?;
-        } else if !options.private_key_password.as_str().is_empty() {
-            validate_eap_password(options.private_key_password.as_str())?;
+        if let Some(options) = options {
+            options.validate().map_err(|e| anyhow::anyhow!(e))?;
+            if !options.is_tls() {
+                super::profile_shape::validate_eap_password(password.as_str())?;
+            } else if !options.private_key_password.as_str().is_empty() {
+                super::profile_shape::validate_eap_password(options.private_key_password.as_str())?;
+            }
+        } else if !password.as_str().is_empty() {
+            super::profile_shape::validate_eap_password(password.as_str())?;
         }
         let wifi = self
             .wifi_device_path()
             .await?
             .context("no Wi-Fi device found")?;
         if let Some(profile) = super::saved_profile_path(self.system_conn(), ssid).await? {
-            if !identity.trim().is_empty() {
-                self.update_eap_profile(&profile, identity, options, hidden)
+            let mut rollback = None;
+            if let Some(options) = options {
+                let previous = self
+                    .update_eap_profile(&profile, identity, options, hidden)
                     .await?;
+                rollback = Some((profile.clone(), previous));
             }
             if !password.as_str().is_empty() {
                 secrets.clear_served(&profile.to_string()).await;
                 secrets
-                    .provide(&profile.to_string(), password.as_str().to_string())
+                    .provide(&profile.to_string(), SETTING_802_1X, password.clone())
                     .await;
             }
             let ap = if hidden {
@@ -628,23 +508,34 @@ impl NmClient {
             } else {
                 self.ap_path_for_ssid(&wifi, ssid).await?
             };
-            let active = self.activate_profile(&wifi, &profile, &ap).await?;
+            let staged = !password.as_str().is_empty();
+            let active = match self.activate_profile(&wifi, &profile, &ap).await {
+                Ok(active) => active,
+                Err(e) => {
+                    secrets.forget_path(&profile.to_string()).await;
+                    return Err(e);
+                }
+            };
             return Ok(ConnectOutcome {
                 active,
                 created: None,
-                commit: None,
+                commit: staged.then(|| profile.clone()),
+                commit_eap: staged,
                 persist_on_success: false,
+                rollback,
             });
         }
+        let options = options.context("enterprise options are required for a new profile")?;
         if !options.is_tls() || (identity.trim().is_empty() && options.client_cert.is_none()) {
-            validate_identity(identity)?;
+            super::profile_shape::validate_identity(identity)?;
         }
         let ap = if hidden {
             root_path()?
         } else {
             self.ap_path_for_ssid(&wifi, ssid).await?
         };
-        let mut profile = enterprise_profile(ssid, identity, password.as_str(), options);
+        let mut profile =
+            super::profile_shape::enterprise_profile(ssid, identity, password.as_str(), options);
         if hidden && let Some(wireless) = profile.get_mut("802-11-wireless") {
             wireless.insert("hidden", Value::new(true));
         }
@@ -658,14 +549,6 @@ impl NmClient {
     }
 
     pub async fn update_psk(&self, profile: &OwnedObjectPath, psk: &str) -> Result<()> {
-        let Some(proxy) = uncached_proxy!(
-            rusty_network_manager::SettingsConnectionProxy,
-            self.system_conn(),
-            profile.clone()
-        ) else {
-            anyhow::bail!("could not open the saved profile");
-        };
-
         let mut map = super::get_settings(self.system_conn(), profile)
             .await
             .context("could not read the saved profile")?;
@@ -674,28 +557,19 @@ impl NmClient {
         }
         let new_secret = zbus::zvariant::OwnedValue::try_from(Value::new(psk))
             .context("could not encode the new password")?;
+        let key_mgmt = zbus::zvariant::OwnedValue::try_from(Value::new("wpa-psk"))
+            .context("could not encode key management")?;
         let sec = map
             .entry("802-11-wireless-security".to_string())
             .or_default();
         sec.insert("psk".to_string(), new_secret);
-        sec.entry("key-mgmt".to_string()).or_insert_with(|| {
-            zbus::zvariant::OwnedValue::try_from(Value::new("wpa-psk")).expect("static str encodes")
-        });
-        let mut full: HashMap<&str, HashMap<&str, Value>> = HashMap::new();
-        for (group, values) in &map {
-            let mut row: HashMap<&str, Value> = HashMap::new();
-            for (key, value) in values {
-                row.insert(
-                    key.as_str(),
-                    Value::try_from(value).context("could not re-encode the saved profile")?,
-                );
-            }
-            full.insert(group.as_str(), row);
-        }
-        proxy.update(full).await?;
+        sec.insert("key-mgmt".to_string(), key_mgmt);
+        map.remove("802-1x");
+        self.push_profile_settings(profile, &map).await?;
         tracing::info!(%profile, "saved profile password updated");
         Ok(())
     }
+
     pub async fn persist_profile(&self, path: &OwnedObjectPath) -> Result<()> {
         let Some(proxy) = uncached_proxy!(
             rusty_network_manager::SettingsConnectionProxy,
@@ -724,14 +598,18 @@ impl NmClient {
     }
     pub async fn delete_unsaved_for_ssid(&self, ssid: &str) -> bool {
         let mut removed = false;
-        for path in super::profiles::wireless_profile_paths(self.system_conn()).await {
+        let Ok(paths) = super::profiles::wireless_profile_paths(self.system_conn()).await else {
+            tracing::warn!(ssid, "could not list profiles to remove unsaved leftovers");
+            return removed;
+        };
+        for path in paths {
             let Some(map) = super::get_settings(self.system_conn(), &path).await else {
                 continue;
             };
             if super::profiles::wireless_ssid(&map).as_deref() != Some(ssid) {
                 continue;
             }
-            if !super::profile_unsaved(self.system_conn(), &path).await {
+            if super::profile_unsaved(self.system_conn(), &path).await != Some(true) {
                 continue;
             }
             match self.delete_profile(&path).await {
@@ -748,12 +626,19 @@ impl NmClient {
     }
     pub async fn forget_all_saved(&self, ssid: &str) -> Result<usize> {
         let mut removed = 0;
-        for _ in 0..8 {
+        loop {
             let Some(path) = super::saved_profile_path(self.system_conn(), ssid).await? else {
                 break;
             };
             self.delete_profile(&path).await?;
             removed += 1;
+            if removed >= 64
+                && super::saved_profile_path(self.system_conn(), ssid)
+                    .await?
+                    .is_some()
+            {
+                anyhow::bail!("too many saved profiles for {ssid}; refusing to continue");
+            }
         }
         if removed == 0 {
             anyhow::bail!("no saved profile for {ssid}");
@@ -778,6 +663,8 @@ impl NmClient {
             created: None,
             commit: None,
             persist_on_success: false,
+            commit_eap: false,
+            rollback: None,
         })
     }
 
@@ -792,8 +679,10 @@ impl NmClient {
             .await?
             .with_context(|| format!("no saved profile for {ssid}"))?;
         secrets.clear_served(&profile.to_string()).await;
-        secrets.provide(&profile.to_string(), psk.to_string()).await;
-        self.dispose_stuck_activation(ssid).await;
+        secrets
+            .provide(&profile.to_string(), SETTING_WIRELESS_SECURITY, psk.clone())
+            .await;
+        self.dispose_stuck_for_profile(&profile).await;
         tracing::info!(
             ssid,
             %profile,
@@ -804,13 +693,50 @@ impl NmClient {
             .await?
             .context("no Wi-Fi device found")?;
         let ap = self.ap_path_for_ssid(&wifi, ssid).await?;
-        let active = self.activate_profile(&wifi, &profile, &ap).await?;
+        let active = match self.activate_profile(&wifi, &profile, &ap).await {
+            Ok(active) => active,
+            Err(e) => {
+                secrets.forget_path(&profile.to_string()).await;
+                return Err(e);
+            }
+        };
         Ok(ConnectOutcome {
             active,
             created: None,
             commit: Some(profile),
             persist_on_success: false,
+            commit_eap: false,
+            rollback: None,
         })
+    }
+
+    pub async fn dispose_stuck_for_profile(&self, profile: &OwnedObjectPath) -> bool {
+        use rusty_network_manager::ActiveProxy;
+        let mut disposed = false;
+        for path in self.nm.active_connections().await.unwrap_or_default() {
+            let Some(proxy) = uncached_proxy!(ActiveProxy, self.system_conn(), path.clone()) else {
+                continue;
+            };
+            if proxy.type_().await.as_deref() != Ok("802-11-wireless") {
+                continue;
+            }
+            if proxy.connection().await.as_ref() != Ok(profile) {
+                continue;
+            }
+            if proxy.state().await.unwrap_or(0) != 1 {
+                continue;
+            }
+            match self.nm.deactivate_connection(&path).await {
+                Ok(()) => {
+                    tracing::info!(%path, %profile, "DeactivateConnection issued (dispose stuck activation)");
+                    disposed = true;
+                }
+                Err(e) => {
+                    tracing::warn!(%path, "could not dispose stuck activation: {e:#}");
+                }
+            }
+        }
+        disposed
     }
 
     pub async fn dispose_stuck_activation(&self, ssid: &str) -> bool {
@@ -867,25 +793,35 @@ impl NmClient {
     }
     pub async fn disconnect_active(&self) -> Result<()> {
         use rusty_network_manager::ActiveProxy;
+        let mut ethernet_fallback: Option<OwnedObjectPath> = None;
         for path in self.nm.active_connections().await.unwrap_or_default() {
             let Some(proxy) = uncached_proxy!(ActiveProxy, self.system_conn(), path.clone()) else {
                 continue;
             };
-            if !matches!(
-                proxy.type_().await.as_deref(),
-                Ok("802-11-wireless") | Ok("802-3-ethernet")
-            ) {
+            let ty = proxy.type_().await.unwrap_or_default();
+            if ty != "802-11-wireless" && ty != "802-3-ethernet" {
                 continue;
             }
             if super::active_conn_is_hotspot(self.system_conn(), &path).await {
                 continue;
             }
+            if ty == "802-11-wireless" {
+                self.nm.deactivate_connection(&path).await?;
+                tracing::info!(%path, "DeactivateConnection issued");
+                return Ok(());
+            }
+            if ethernet_fallback.is_none() {
+                ethernet_fallback = Some(path);
+            }
+        }
+        if let Some(path) = ethernet_fallback {
             self.nm.deactivate_connection(&path).await?;
             tracing::info!(%path, "DeactivateConnection issued");
             return Ok(());
         }
         anyhow::bail!("no active Wi-Fi connection to disconnect");
     }
+
     pub async fn activate_vpn(&self, id: &str) -> Result<()> {
         let profile = self
             .vpn_connections()
@@ -921,7 +857,13 @@ impl NmClient {
         }
         anyhow::bail!("vpn {id} is not active");
     }
-    pub async fn active_wifi_snapshot(&self) -> Option<(zbus::zvariant::OwnedObjectPath, String)> {
+    pub async fn active_wifi_snapshot(
+        &self,
+    ) -> Option<(
+        zbus::zvariant::OwnedObjectPath,
+        String,
+        zbus::zvariant::OwnedObjectPath,
+    )> {
         use rusty_network_manager::ActiveProxy;
         for path in self.nm.active_connections().await.unwrap_or_default() {
             let Some(proxy) = uncached_proxy!(ActiveProxy, self.system_conn(), path.clone()) else {
@@ -951,8 +893,13 @@ impl NmClient {
                 .get("802-11-wireless")
                 .and_then(|w| w.get("ssid"))
                 .and_then(super::bytes_to_ssid);
-            if let Some(ssid) = ssid {
-                return Some((profile, ssid));
+            let device = proxy
+                .devices()
+                .await
+                .ok()
+                .and_then(|d| d.into_iter().next());
+            if let (Some(ssid), Some(device)) = (ssid, device) {
+                return Some((profile, ssid, device));
             }
         }
         None
@@ -984,19 +931,48 @@ impl NmClient {
             .await
             .context("could not read active connection state")
     }
+    async fn dispose_path(&self, active: &OwnedObjectPath) {
+        if self
+            .current_active_state(active)
+            .await
+            .is_ok_and(|s| s == 1)
+        {
+            match self.nm.deactivate_connection(active).await {
+                Ok(()) => {
+                    tracing::info!(path = %active, "DeactivateConnection issued (dispose stuck activation)");
+                }
+                Err(e) => {
+                    tracing::warn!(path = %active, "could not dispose stuck activation: {e:#}");
+                }
+            }
+        }
+    }
+
     pub(crate) async fn poll_active_state(
         &self,
         path: &OwnedObjectPath,
         ssid: &Ssid,
         window: Duration,
     ) -> bool {
+        self.poll_active_state_full(path, ssid, window).await.0
+    }
+
+    pub(crate) async fn poll_active_state_full(
+        &self,
+        path: &OwnedObjectPath,
+        ssid: &Ssid,
+        window: Duration,
+    ) -> (bool, Option<u32>) {
         let mut deadline = tokio::time::Instant::now() + window;
         let mut errors = 0u32;
         let mut extended = false;
         loop {
             match self.current_active_state(path).await {
-                Ok(2) => return true,
-                Ok(4) | Ok(5) => return false,
+                Ok(2) => return (true, None),
+                Ok(4) | Ok(5) => {
+                    let reason = active_reason(self.system_conn(), path).await;
+                    return (false, reason);
+                }
                 Ok(state) => {
                     errors = 0;
                     if tokio::time::Instant::now() >= deadline {
@@ -1011,21 +987,24 @@ impl NmClient {
                             continue;
                         }
                         tracing::warn!(ssid = %ssid.as_str(), %path, "activation window elapsed; cancelling stale attempt");
-                        self.dispose_stuck_activation(ssid.as_str()).await;
-                        return false;
+                        let reason = active_reason(self.system_conn(), path).await;
+                        self.dispose_path(path).await;
+                        return (false, reason);
                     }
                 }
                 Err(_) => {
                     errors += 1;
                     if errors >= 3 {
                         tracing::warn!(ssid = %ssid.as_str(), %path, "activation state unreadable; failing the attempt");
-                        self.dispose_stuck_activation(ssid.as_str()).await;
-                        return false;
+                        let reason = active_reason(self.system_conn(), path).await;
+                        self.dispose_path(path).await;
+                        return (false, reason);
                     }
                     if tokio::time::Instant::now() >= deadline {
                         tracing::warn!(ssid = %ssid.as_str(), %path, "activation window elapsed; cancelling stale attempt");
-                        self.dispose_stuck_activation(ssid.as_str()).await;
-                        return false;
+                        let reason = active_reason(self.system_conn(), path).await;
+                        self.dispose_path(path).await;
+                        return (false, reason);
                     }
                 }
             }
@@ -1043,7 +1022,10 @@ impl NmClient {
         prev: Option<PrevWifi>,
         created: Option<OwnedObjectPath>,
         commit: Option<OwnedObjectPath>,
+        commit_eap: bool,
         persist_on_success: bool,
+        rollback: Option<(OwnedObjectPath, super::profiles::SettingsMap)>,
+        enterprise: bool,
         secrets: &SecretStore,
         feed: &async_channel::Sender<UiEvent>,
         watch_rx: &ModelRx,
@@ -1053,10 +1035,13 @@ impl NmClient {
     ) {
         let current = || epoch.load(Ordering::Relaxed) == mine;
         tracing::info!(ssid = %target.as_str(), %active, "watching activation state");
-        let watch_path = commit.clone().map(|p| p.to_string());
+        let watch_path = commit
+            .clone()
+            .or_else(|| created.clone())
+            .map(|p| p.to_string());
         let mut wrong_password = false;
-        let landed = tokio::select! {
-            r = self.poll_active_state(active, target, WATCH_WINDOW) => r,
+        let (landed, poll_reason) = tokio::select! {
+            r = self.poll_active_state_full(active, target, WATCH_WINDOW) => r,
             _ = async {
                 loop {
                     tokio::time::sleep(Duration::from_millis(400)).await;
@@ -1068,8 +1053,8 @@ impl NmClient {
                 }
             } => {
                 wrong_password = true;
-                self.dispose_stuck_activation(target.as_str()).await;
-                false
+                self.dispose_path(active).await;
+                (false, None)
             }
         };
         if landed {
@@ -1081,7 +1066,11 @@ impl NmClient {
             if let Some(path) = &commit
                 && let Some(secret) = secrets.take_served_psk(&path.to_string()).await
             {
-                match self.update_psk(path, secret.as_str()).await {
+                match if commit_eap {
+                    self.update_eap_password(path, secret.as_str()).await
+                } else {
+                    self.update_psk(path, secret.as_str()).await
+                } {
                     Ok(()) => tracing::info!(
                         ssid = %target.as_str(),
                         "verified password saved to the stored profile"
@@ -1109,8 +1098,11 @@ impl NmClient {
             let _ = feed.try_send(UiEvent::ClearConnecting(target.clone()));
             return;
         }
-        let reason = active_reason(self.system_conn(), active).await;
-        match reason_message(reason, wrong_password) {
+        let reason = match poll_reason {
+            Some(r) => Some(r),
+            None => active_reason(self.system_conn(), active).await,
+        };
+        match reason_message(reason, wrong_password, enterprise) {
             Some(message) => {
                 let _ = feed.try_send(UiEvent::SsidError {
                     ssid: target.clone(),
@@ -1125,6 +1117,11 @@ impl NmClient {
         if let Some(path) = &commit {
             secrets.clear_served(&path.to_string()).await;
         }
+        if let Some((path, old_map)) = &rollback
+            && let Err(e) = self.restore_profile_settings(path, old_map).await
+        {
+            tracing::warn!(ssid = %target.as_str(), %path, "could not restore previous enterprise settings: {e:#}");
+        }
         if let Some(path) = created
             && let Err(e) = self.delete_profile(&path).await
         {
@@ -1133,7 +1130,7 @@ impl NmClient {
                 "could not remove failed connection profile: {e:#}"
             );
         }
-        if let Some(p) = prev.filter(|p| p.ssid.as_str() != target.as_str()) {
+        if let Some(p) = rollback_target(prev, target) {
             let start = std::time::Instant::now();
             while start.elapsed() < QUIET_BEFORE_RETRY {
                 if !current() {
@@ -1209,7 +1206,7 @@ mod tests {
     use super::*;
     #[test]
     fn open_profile_shape() {
-        let p = open_profile("Cafe");
+        let p = crate::nm_client::profile_shape::open_profile("Cafe");
         assert_eq!(p.len(), 4);
         assert!(p.contains_key("connection"));
         assert!(p.contains_key("802-11-wireless"));
@@ -1222,7 +1219,7 @@ mod tests {
     }
     #[test]
     fn secure_profile_shape() {
-        let p = secure_profile("Home", "hunter2");
+        let p = crate::nm_client::profile_shape::secure_profile("Home", "hunter2");
         assert!(p.contains_key("802-11-wireless-security"));
         let sec = &p["802-11-wireless-security"];
         assert!(matches!(&sec["key-mgmt"], Value::Str(s) if s.as_str() == "wpa-psk"));
@@ -1230,13 +1227,13 @@ mod tests {
     }
     #[test]
     fn hidden_profile_sets_flag() {
-        let open = hidden_profile("Hid", "");
+        let open = crate::nm_client::profile_shape::hidden_profile("Hid", "");
         assert!(matches!(
             &open["802-11-wireless"]["hidden"],
             Value::Bool(true)
         ));
         assert!(!open.contains_key("802-11-wireless-security"));
-        let sec = hidden_profile("Hid", "pw123456");
+        let sec = crate::nm_client::profile_shape::hidden_profile("Hid", "pw123456");
         assert!(matches!(
             &sec["802-11-wireless"]["hidden"],
             Value::Bool(true)
@@ -1248,7 +1245,12 @@ mod tests {
     #[test]
     fn enterprise_profile_shape() {
         let opts = crate::state::EnterpriseOptions::default();
-        let p = enterprise_profile("CorpNet", "alice@corp.example", "s3cret!", &opts);
+        let p = crate::nm_client::profile_shape::enterprise_profile(
+            "CorpNet",
+            "alice@corp.example",
+            "s3cret!",
+            &opts,
+        );
         assert!(p.contains_key("802-11-wireless-security"));
         assert!(p.contains_key("802-1x"));
         let sec = &p["802-11-wireless-security"];
@@ -1262,13 +1264,13 @@ mod tests {
     }
     #[test]
     fn enterprise_validation_rules() {
-        assert!(validate_identity("alice").is_ok());
-        assert!(validate_identity(" ").is_err());
-        assert!(validate_identity("").is_err());
-        assert!(validate_eap_password("x").is_ok());
-        assert!(validate_eap_password("").is_err());
-        assert!(validate_eap_password("a b c").is_ok());
-        assert!(validate_eap_password("bad\npw").is_err());
+        assert!(crate::nm_client::profile_shape::validate_identity("alice").is_ok());
+        assert!(crate::nm_client::profile_shape::validate_identity(" ").is_err());
+        assert!(crate::nm_client::profile_shape::validate_identity("").is_err());
+        assert!(crate::nm_client::profile_shape::validate_eap_password("x").is_ok());
+        assert!(crate::nm_client::profile_shape::validate_eap_password("").is_err());
+        assert!(crate::nm_client::profile_shape::validate_eap_password("a b c").is_ok());
+        assert!(crate::nm_client::profile_shape::validate_eap_password("bad\npw").is_err());
     }
     #[test]
     fn apply_eap_settings_converts_a_psk_profile() {
@@ -1287,7 +1289,14 @@ mod tests {
             ]),
         );
         let opts = crate::state::EnterpriseOptions::default();
-        apply_eap_settings(&mut map, "alice", Some("s3cret!"), &opts, false);
+        crate::nm_client::profile_shape::apply_eap_settings(
+            &mut map,
+            "alice",
+            Some("s3cret!"),
+            &opts,
+            false,
+        )
+        .unwrap();
         let sec = &map["802-11-wireless-security"];
         assert!(!sec.contains_key("psk"));
         let eap = &map["802-1x"];
@@ -1307,7 +1316,7 @@ mod tests {
             ..Default::default()
         };
         assert!(opts.validate().is_ok());
-        let p = enterprise_profile("CorpNet", "alice", "", &opts);
+        let p = crate::nm_client::profile_shape::enterprise_profile("CorpNet", "alice", "", &opts);
         let eap = &p["802-1x"];
         assert!(!eap.contains_key("phase2-auth"));
         assert!(!eap.contains_key("password"));
@@ -1318,7 +1327,8 @@ mod tests {
         opts.method = "peap".to_string();
         opts.ca_mode = 1;
         opts.ca_cert = None;
-        let p = enterprise_profile("CorpNet", "alice", "pw", &opts);
+        let p =
+            crate::nm_client::profile_shape::enterprise_profile("CorpNet", "alice", "pw", &opts);
         let eap = &p["802-1x"];
         assert!(matches!(&eap["phase2-auth"], Value::Str(s) if s.as_str() == "mschapv2"));
         assert!(matches!(&eap["system-ca-certs"], Value::Bool(false)));
@@ -1354,7 +1364,8 @@ mod tests {
             ]),
         );
         let opts = crate::state::EnterpriseOptions::default();
-        apply_eap_settings(&mut map, "alice", None, &opts, true);
+        crate::nm_client::profile_shape::apply_eap_settings(&mut map, "alice", None, &opts, true)
+            .unwrap();
         let eap = &map["802-1x"];
         assert!(!eap.contains_key("client-cert"));
         assert!(eap.contains_key("phase2-auth"));
@@ -1373,36 +1384,113 @@ mod tests {
         assert!(validate_psk("").is_err());
     }
     #[test]
-    fn open_connects_never_persist_a_new_profile() {
-        fn simulate(secured: bool) -> ConnectOutcome {
-            ConnectOutcome {
-                active: root_path().unwrap(),
-                created: if secured {
-                    None
-                } else {
-                    Some(root_path().unwrap())
-                },
-                commit: None,
-                persist_on_success: false,
-            }
-        }
-        assert!(!simulate(true).persist_on_success);
-        assert!(!simulate(false).persist_on_success);
+    fn reason_message_table() {
+        assert_eq!(
+            reason_message(Some(10), false, false).as_deref(),
+            Some(MSG_WRONG_PASSWORD)
+        );
+        assert_eq!(
+            reason_message(Some(10), false, true).as_deref(),
+            Some(crate::state::MSG_WRONG_ENTERPRISE)
+        );
+        assert_eq!(
+            reason_message(None, true, true).as_deref(),
+            Some(crate::state::MSG_WRONG_ENTERPRISE)
+        );
+        assert_eq!(
+            reason_message(Some(9), false, false).as_deref(),
+            Some("Password required")
+        );
+        assert_eq!(
+            reason_message(Some(6), false, false).as_deref(),
+            Some("Connection timed out")
+        );
+        assert_eq!(
+            reason_message(Some(7), false, false).as_deref(),
+            Some("Connection timed out")
+        );
+        assert_eq!(
+            reason_message(Some(12), false, false).as_deref(),
+            Some("A required service or dependency failed")
+        );
+        assert_eq!(
+            reason_message(Some(11), false, false).as_deref(),
+            Some("Connection disappeared; try again")
+        );
+        assert_eq!(reason_message(Some(2), false, false), None);
+        assert_eq!(
+            reason_message(Some(99), false, false).as_deref(),
+            Some(MSG_FAILED)
+        );
     }
+
     #[test]
-    fn wrapper_restores_skips_a_target_itself() {
-        let prev = PrevWifi {
+    fn rollback_target_skips_the_target_itself() {
+        let mk = || PrevWifi {
             profile: root_path().unwrap(),
             ssid: "Home".into(),
         };
-        assert!(!prev_filter_applies(&prev, "Home"));
-        let other = PrevWifi {
-            profile: root_path().unwrap(),
-            ssid: "Cafe".into(),
-        };
-        assert!(prev_filter_applies(&other, "Home"));
+        assert!(rollback_target(Some(mk()), &Ssid::from("Home")).is_none());
+        let kept = rollback_target(Some(mk()), &Ssid::from("Cafe"));
+        assert_eq!(
+            kept.map(|p| p.ssid.as_str().to_string()),
+            Some("Home".to_string())
+        );
+        assert!(rollback_target(None, &Ssid::from("Home")).is_none());
     }
-    fn prev_filter_applies(p: &PrevWifi, target: &str) -> bool {
-        p.ssid != target
+
+    #[test]
+    fn apply_clears_stale_keys_and_hidden() {
+        use zbus::zvariant::OwnedValue;
+        let enc = |v: Value<'_>| OwnedValue::try_from(v).unwrap();
+        let mut map: HashMap<String, HashMap<String, OwnedValue>> = HashMap::new();
+        map.insert(
+            "802-1x".to_string(),
+            HashMap::from([
+                ("identity".to_string(), enc(Value::new("old"))),
+                ("password".to_string(), enc(Value::new("oldpw"))),
+                ("subject-match".to_string(), enc(Value::new("CN=x"))),
+                ("pin".to_string(), enc(Value::new("1234"))),
+                ("phase1-auth".to_string(), enc(Value::new("tls"))),
+            ]),
+        );
+        map.insert(
+            "802-11-wireless".to_string(),
+            HashMap::from([("hidden".to_string(), enc(Value::new(true)))]),
+        );
+        map.insert(
+            "802-11-wireless-security".to_string(),
+            HashMap::from([
+                ("wep-key0".to_string(), enc(Value::new("abcde"))),
+                ("auth-alg".to_string(), enc(Value::new("open"))),
+                ("psk".to_string(), enc(Value::new("hunter2"))),
+            ]),
+        );
+        let opts = crate::state::EnterpriseOptions::default();
+        crate::nm_client::profile_shape::apply_eap_settings(&mut map, "alice", None, &opts, false)
+            .unwrap();
+        let eap = &map["802-1x"];
+        assert!(!eap.contains_key("subject-match"));
+        assert!(!eap.contains_key("pin"));
+        assert!(!eap.contains_key("phase1-auth"));
+        assert!(!eap.contains_key("password"));
+        assert_eq!(
+            match &*eap["identity"] {
+                Value::Str(s) => Some(s.as_str()),
+                _ => None,
+            },
+            Some("alice")
+        );
+        assert!(!map["802-11-wireless"].contains_key("hidden"));
+        let sec = &map["802-11-wireless-security"];
+        assert!(!sec.contains_key("wep-key0"));
+        assert!(!sec.contains_key("auth-alg"));
+        assert!(!sec.contains_key("psk"));
+    }
+
+    #[test]
+    fn psk_validation_accepts_64_hex() {
+        assert!(validate_psk(&"ab".repeat(32)).is_ok());
+        assert!(validate_psk(&format!("{}x", "ab".repeat(32))).is_err());
     }
 }

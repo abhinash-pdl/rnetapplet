@@ -1,6 +1,7 @@
 use crate::state::{Secret, UiEvent};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, oneshot};
 use zbus::fdo;
@@ -9,51 +10,119 @@ pub const AGENT_PATH: &str = "/org/freedesktop/NetworkManager/SecretAgent";
 pub const AGENT_IDENTIFIER: &str = "dev.abhinash-pdl.rnetapplet";
 pub const FLAG_REQUEST_NEW: u32 = 0x2;
 pub const SECRET_TIMEOUT: Duration = Duration::from_secs(25);
+pub const SETTING_WIRELESS_SECURITY: &str = "802-11-wireless-security";
+pub const SETTING_802_1X: &str = "802-1x";
 const MAX_PROVIDED_PATHS: usize = 16;
 const MAX_PROVIDED_PER_PATH: usize = 4;
 const MAX_WAITERS: usize = 16;
-struct Waiter {
-    path: String,
 
-    tx: oneshot::Sender<Option<String>>,
+type SecretKey = (String, String);
+
+struct Waiter {
+    key: SecretKey,
+    id: u64,
+    tx: oneshot::Sender<Option<Secret>>,
 }
+
 #[derive(Default)]
 struct Inner {
-    provided: HashMap<String, Vec<String>>,
+    provided: HashMap<SecretKey, Vec<Secret>>,
+    provided_order: Vec<SecretKey>,
     waiters: Vec<Waiter>,
     served_psk: HashMap<String, Secret>,
     rejected: HashMap<String, u32>,
+    next_id: u64,
 }
+
+fn sweep_dead(g: &mut Inner) {
+    g.waiters.retain(|w| !w.tx.is_closed());
+}
+
+fn cap_served(g: &mut Inner) {
+    while g.served_psk.len() > MAX_PROVIDED_PATHS
+        && let Some(k) = g.served_psk.keys().next().cloned()
+    {
+        g.served_psk.remove(&k);
+    }
+    while g.rejected.len() > MAX_PROVIDED_PATHS
+        && let Some(k) = g.rejected.keys().next().cloned()
+    {
+        g.rejected.remove(&k);
+    }
+}
+
 #[derive(Default)]
 pub struct SecretStore {
     inner: Mutex<Inner>,
 }
+
+pub enum WaitStart {
+    Queued(Secret),
+    Pending(PendingSecret),
+}
+
+pub struct PendingSecret {
+    rx: Option<oneshot::Receiver<Option<Secret>>>,
+    id: u64,
+    store: Arc<SecretStore>,
+}
+
+impl PendingSecret {
+    pub async fn resolve(&mut self) -> Option<Secret> {
+        self.rx.take()?.await.ok().flatten()
+    }
+    pub async fn cancel(self) {
+        let mut g = self.store.inner.lock().await;
+        if let Some(pos) = g.waiters.iter().position(|w| w.id == self.id) {
+            let w = g.waiters.remove(pos);
+            let _ = w.tx.send(None);
+        }
+    }
+}
+
 impl SecretStore {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
-    pub async fn provide(&self, path: &str, psk: String) -> bool {
+
+    pub async fn provide(&self, path: &str, setting: &str, psk: Secret) -> bool {
+        let key = (path.to_string(), setting.to_string());
         let mut g = self.inner.lock().await;
         g.rejected.remove(path);
-        if g.waiters.iter().any(|w| w.path == path) {
-            let mut i = 0;
-            while i < g.waiters.len() {
-                if g.waiters[i].path == path {
-                    let w = g.waiters.remove(i);
-                    let _ = w.tx.send(Some(psk.clone()));
-                } else {
-                    i += 1;
+        sweep_dead(&mut g);
+        let mut delivered = false;
+        let mut i = 0;
+        while i < g.waiters.len() {
+            if g.waiters[i].key == key {
+                let w = g.waiters.remove(i);
+                if w.tx.send(Some(psk.clone())).is_ok() {
+                    delivered = true;
                 }
+            } else {
+                i += 1;
             }
+        }
+        if delivered {
+            g.served_psk.insert(path.to_string(), psk);
+            cap_served(&mut g);
             return true;
         }
-        if g.provided.len() >= MAX_PROVIDED_PATHS
-            && !g.provided.contains_key(path)
-            && let Some(k) = g.provided.keys().next().cloned()
-        {
-            g.provided.remove(&k);
+        if !g.provided.contains_key(&key) {
+            while g.provided.len() >= MAX_PROVIDED_PATHS {
+                match g.provided_order.first() {
+                    Some(oldest) if g.provided.contains_key(oldest) => {
+                        let k = oldest.clone();
+                        g.provided.remove(&k);
+                    }
+                    Some(_) => {
+                        g.provided_order.remove(0);
+                    }
+                    None => break,
+                }
+            }
+            g.provided_order.push(key.clone());
         }
-        let slot = g.provided.entry(path.to_string()).or_default();
+        let slot = g.provided.entry(key).or_default();
         if slot.len() >= MAX_PROVIDED_PER_PATH {
             slot.remove(0);
         }
@@ -61,15 +130,12 @@ impl SecretStore {
         false
     }
 
-    pub async fn try_take(&self, path: &str) -> Option<String> {
+    pub async fn try_take(&self, path: &str, setting: &str) -> Option<Secret> {
+        let key = (path.to_string(), setting.to_string());
         let mut g = self.inner.lock().await;
-        let v = g.provided.get_mut(path)?;
-        let psk = v.pop()?;
-        if v.is_empty() {
-            g.provided.remove(path);
-        }
-        g.served_psk
-            .insert(path.to_string(), Secret::from(psk.as_str()));
+        let psk = g.provided.remove(&key)?.pop()?;
+        g.served_psk.insert(path.to_string(), psk.clone());
+        cap_served(&mut g);
         Some(psk)
     }
 
@@ -81,6 +147,7 @@ impl SecretStore {
         let mut g = self.inner.lock().await;
         if g.served_psk.contains_key(path) {
             *g.rejected.entry(path.to_string()).or_default() += 1;
+            cap_served(&mut g);
         }
     }
 
@@ -99,54 +166,49 @@ impl SecretStore {
         self.inner.lock().await.served_psk.remove(path);
     }
 
-    pub async fn wait(&self, path: &str) -> Option<String> {
-        let key = path.to_string();
-        let rx = {
-            let mut g = self.inner.lock().await;
-            if let Some(mut queued) = g.provided.remove(path)
-                && let Some(psk) = queued.pop()
-            {
-                if !queued.is_empty() {
-                    g.provided.insert(path.to_string(), queued);
-                }
-                g.served_psk.insert(key.clone(), Secret::from(psk.as_str()));
-                return Some(psk);
-            }
-            let (tx, rx) = oneshot::channel();
-            if g.waiters.len() >= MAX_WAITERS {
-                drop(g);
-                return None;
-            }
-            g.waiters.push(Waiter {
-                path: path.to_string(),
-                tx,
-            });
-            rx
-        };
-        match rx.await.ok().flatten() {
-            Some(psk) => {
-                self.inner
-                    .lock()
-                    .await
-                    .served_psk
-                    .insert(key, Secret::from(psk.as_str()));
-                Some(psk)
-            }
-            None => None,
-        }
-    }
-    pub async fn forget_path(&self, path: &str) {
+    pub async fn begin_wait(self: &Arc<Self>, path: &str, setting: &str) -> Result<WaitStart, ()> {
+        let key = (path.to_string(), setting.to_string());
         let mut g = self.inner.lock().await;
-        g.provided.remove(path);
-        g.served_psk.remove(path);
-        g.waiters.retain(|w| w.path != path);
+        sweep_dead(&mut g);
+        if let Some(mut queued) = g.provided.remove(&key)
+            && let Some(psk) = queued.pop()
+        {
+            g.served_psk.insert(path.to_string(), psk.clone());
+            cap_served(&mut g);
+            return Ok(WaitStart::Queued(psk));
+        }
+        if g.waiters.len() >= MAX_WAITERS {
+            return Err(());
+        }
+        let id = g.next_id;
+        g.next_id += 1;
+        let (tx, rx) = oneshot::channel();
+        g.waiters.push(Waiter {
+            key: key.clone(),
+            id,
+            tx,
+        });
+        Ok(WaitStart::Pending(PendingSecret {
+            rx: Some(rx),
+            id,
+            store: self.clone(),
+        }))
     }
 
-    pub async fn cancel_path(&self, path: &str) {
+    pub async fn forget_path(&self, path: &str) {
+        let mut g = self.inner.lock().await;
+        g.provided.retain(|k, _| k.0 != path);
+        g.served_psk.remove(path);
+        g.rejected.remove(path);
+        g.waiters.retain(|w| w.key.0 != path);
+    }
+
+    pub async fn cancel_path(&self, path: &str, setting: &str) {
+        let key = (path.to_string(), setting.to_string());
         let mut g = self.inner.lock().await;
         let mut i = 0;
         while i < g.waiters.len() {
-            if g.waiters[i].path == path {
+            if g.waiters[i].key == key {
                 let w = g.waiters.remove(i);
                 let _ = w.tx.send(None);
             } else {
@@ -160,9 +222,10 @@ pub fn extract_ssid(connection: &HashMap<String, HashMap<String, OwnedValue>>) -
         .get("802-11-wireless")
         .and_then(|w| w.get("ssid"))?;
     let bytes: Vec<u8> = match &**ssid_val {
-        zbus::zvariant::Value::Array(arr) => {
-            arr.iter().filter_map(|v| u8::try_from(v).ok()).collect()
-        }
+        zbus::zvariant::Value::Array(arr) => arr
+            .iter()
+            .map(|v| u8::try_from(v).ok())
+            .collect::<Option<Vec<u8>>>()?,
         _ => return None,
     };
     crate::nm_client::aps::decode_ssid(&bytes)
@@ -274,26 +337,26 @@ impl SecretAgentImpl {
     ) -> fdo::Result<HashMap<String, HashMap<String, OwnedValue>>> {
         let path = connection_path.to_string();
         let request_new = flags & FLAG_REQUEST_NEW != 0;
+        let enterprise = setting_name == SETTING_802_1X;
+        if setting_name != SETTING_WIRELESS_SECURITY && !enterprise {
+            return Err(defer_to_other_agents("not a Wi-Fi security setting"));
+        }
         if request_new {
             self.store.note_rejected(&path).await;
         }
         let cached = if request_new {
             None
         } else {
-            self.store.try_take(&path).await
+            self.store.try_take(&path, &setting_name).await
         };
-        let enterprise = setting_name == "802-1x";
         if let Some(psk) = cached {
             let ssid = extract_ssid(&connection).unwrap_or_default();
             tracing::info!(%ssid, %setting_name, "served stored secret");
             return if enterprise {
-                eap_secrets_map_for(&hints, &psk)
+                eap_secrets_map_for(&hints, psk.as_str())
             } else {
-                secrets_map(&psk)
+                secrets_map(psk.as_str())
             };
-        }
-        if setting_name != "802-11-wireless-security" && !enterprise {
-            return Err(defer_to_other_agents("not a Wi-Fi security setting"));
         }
         let Some(ssid) = extract_ssid(&connection) else {
             return Err(defer_to_other_agents("no 802-11-wireless.ssid in request"));
@@ -302,6 +365,19 @@ impl SecretAgentImpl {
         if !request_new {
             return Err(defer_to_other_agents("secret not held by this agent"));
         }
+        let mut pending = match self.store.begin_wait(&path, &setting_name).await {
+            Ok(WaitStart::Queued(psk)) => {
+                return if enterprise {
+                    eap_secrets_map_for(&hints, psk.as_str())
+                } else {
+                    secrets_map(psk.as_str())
+                };
+            }
+            Ok(WaitStart::Pending(p)) => p,
+            Err(()) => {
+                return Err(fdo::Error::Failed("secret request cancelled".into()));
+            }
+        };
         let event = if enterprise {
             UiEvent::EnterpriseSecretsNeeded {
                 ssid: ssid.clone().into(),
@@ -316,21 +392,29 @@ impl SecretAgentImpl {
                 request_new,
             }
         };
-        if self.events.try_send(event).is_err() {
-            tracing::warn!(%ssid, "UI channel busy; cancelling secret request");
-            return Err(fdo::Error::Failed("UI channel busy".into()));
+        match self.events.try_send(event) {
+            Ok(()) => {}
+            Err(async_channel::TrySendError::Full(_)) => {
+                pending.cancel().await;
+                tracing::warn!(%ssid, "UI channel busy; cancelling secret request");
+                return Err(fdo::Error::Failed("UI channel busy".into()));
+            }
+            Err(async_channel::TrySendError::Closed(_)) => {
+                pending.cancel().await;
+                return Err(defer_to_other_agents("UI unavailable"));
+            }
         }
-        match tokio::time::timeout(SECRET_TIMEOUT, self.store.wait(&path)).await {
+        match tokio::time::timeout(SECRET_TIMEOUT, pending.resolve()).await {
             Ok(Some(psk)) => {
                 if enterprise {
-                    eap_secrets_map_for(&hints, &psk)
+                    eap_secrets_map_for(&hints, psk.as_str())
                 } else {
-                    secrets_map(&psk)
+                    secrets_map(psk.as_str())
                 }
             }
             Ok(None) => Err(fdo::Error::Failed("secret request cancelled".into())),
             Err(_) => {
-                self.store.cancel_path(&path).await;
+                pending.cancel().await;
                 Err(fdo::Error::Failed("timed out waiting for password".into()))
             }
         }
@@ -341,7 +425,9 @@ impl SecretAgentImpl {
         setting_name: String,
     ) -> fdo::Result<()> {
         tracing::debug!(%connection_path, %setting_name, "SecretAgent CancelGetSecrets");
-        self.store.cancel_path(&connection_path.to_string()).await;
+        self.store
+            .cancel_path(&connection_path.to_string(), &setting_name)
+            .await;
         Ok(())
     }
     async fn save_secrets(
@@ -349,12 +435,21 @@ impl SecretAgentImpl {
         connection: HashMap<String, HashMap<String, OwnedValue>>,
         connection_path: zbus::zvariant::OwnedObjectPath,
     ) -> fdo::Result<()> {
-        let Some(psk) = extract_psk(&connection).or_else(|| extract_eap_password(&connection))
-        else {
+        let (psk, setting) = if let Some(psk) = extract_psk(&connection) {
+            (psk, SETTING_WIRELESS_SECURITY)
+        } else if let Some(psk) = extract_eap_password(&connection) {
+            (psk, SETTING_802_1X)
+        } else {
             tracing::debug!(%connection_path, "SaveSecrets without a secret");
             return Ok(());
         };
-        self.store.provide(&connection_path.to_string(), psk).await;
+        self.store
+            .provide(
+                &connection_path.to_string(),
+                setting,
+                Secret::from(psk.as_str()),
+            )
+            .await;
         tracing::debug!(%connection_path, "SaveSecrets kept for this session");
         Ok(())
     }
@@ -374,12 +469,16 @@ pub async fn register(
     store: Arc<SecretStore>,
     events: async_channel::Sender<UiEvent>,
 ) -> anyhow::Result<()> {
-    let agent = SecretAgentImpl { store, events };
-    client
-        .system_conn()
-        .object_server()
-        .at(AGENT_PATH, agent)
-        .await?;
+    static PLACED: AtomicBool = AtomicBool::new(false);
+    if !PLACED.load(Ordering::SeqCst) {
+        let agent = SecretAgentImpl { store, events };
+        client
+            .system_conn()
+            .object_server()
+            .at(AGENT_PATH, agent)
+            .await?;
+        PLACED.store(true, Ordering::SeqCst);
+    }
     let mgr = rusty_network_manager::AgentManagerProxy::new(client.system_conn()).await?;
     mgr.register_with_capabilities(AGENT_IDENTIFIER, 0).await?;
     tracing::info!("SecretAgent registered with NetworkManager");
@@ -427,9 +526,10 @@ mod tests {
     #[tokio::test]
     async fn forget_path_drops_secret_and_waiters() {
         let s = SecretStore::new();
-        s.provide("/c/1", "pw1".into()).await;
+        s.provide("/c/1", SETTING_WIRELESS_SECURITY, Secret::from("pw1"))
+            .await;
         s.forget_path("/c/1").await;
-        assert_eq!(s.try_take("/c/1").await, None);
+        assert_eq!(s.try_take("/c/1", SETTING_WIRELESS_SECURITY).await, None);
     }
 
     #[test]
@@ -469,6 +569,17 @@ mod tests {
     }
 
     #[test]
+    fn eap_both_hints_share_one_password() {
+        let m = eap_secrets_map_for(
+            &["password".to_string(), "private-key-password".to_string()],
+            "pw",
+        )
+        .unwrap();
+        assert!(m["802-1x"].contains_key("password"));
+        assert!(m["802-1x"].contains_key("private-key-password"));
+    }
+
+    #[test]
     fn eap_secrets_map_shape() {
         let m = eap_secrets_map_for(&["password".to_string()], "s3cret!").expect("test map");
         assert!(m.contains_key("802-1x"));
@@ -478,8 +589,14 @@ mod tests {
     #[tokio::test]
     async fn clear_served_drops_consumption_proof() {
         let s = SecretStore::new();
-        s.provide("/c/3", "pw3".into()).await;
-        assert_eq!(s.try_take("/c/3").await.as_deref(), Some("pw3"));
+        s.provide("/c/3", SETTING_WIRELESS_SECURITY, Secret::from("pw3"))
+            .await;
+        assert_eq!(
+            s.try_take("/c/3", SETTING_WIRELESS_SECURITY)
+                .await
+                .as_deref(),
+            Some("pw3")
+        );
         s.clear_served("/c/3").await;
         assert!(s.take_served_psk("/c/3").await.is_none());
     }
@@ -488,20 +605,33 @@ mod tests {
         let s = SecretStore::new();
         s.note_rejected("/c/9").await;
         assert!(!s.rejected("/c/9").await);
-        s.provide("/c/9", "pw9".into()).await;
-        assert_eq!(s.try_take("/c/9").await.as_deref(), Some("pw9"));
+        s.provide("/c/9", SETTING_WIRELESS_SECURITY, Secret::from("pw9"))
+            .await;
+        assert_eq!(
+            s.try_take("/c/9", SETTING_WIRELESS_SECURITY)
+                .await
+                .as_deref(),
+            Some("pw9")
+        );
         s.note_rejected("/c/9").await;
         assert!(s.rejected("/c/9").await);
-        s.provide("/c/9", "pw9b".into()).await;
+        s.provide("/c/9", SETTING_WIRELESS_SECURITY, Secret::from("pw9b"))
+            .await;
         assert!(!s.rejected("/c/9").await);
     }
     #[tokio::test]
     async fn take_reports_consumed_secret_value_once() {
         let s = SecretStore::new();
         assert!(s.take_served_psk("/c/1").await.is_none());
-        s.provide("/c/1", "pw1".into()).await;
+        s.provide("/c/1", SETTING_WIRELESS_SECURITY, Secret::from("pw1"))
+            .await;
         assert!(s.take_served_psk("/c/1").await.is_none());
-        assert_eq!(s.try_take("/c/1").await.as_deref(), Some("pw1"));
+        assert_eq!(
+            s.try_take("/c/1", SETTING_WIRELESS_SECURITY)
+                .await
+                .as_deref(),
+            Some("pw1")
+        );
         assert_eq!(s.take_served_psk("/c/1").await.as_deref(), Some("pw1"));
         assert!(s.take_served_psk("/c/1").await.is_none());
     }
@@ -509,9 +639,15 @@ mod tests {
     async fn wait_success_marks_path_served() {
         let s = SecretStore::new();
         let s2 = s.clone();
-        let waiter = tokio::spawn(async move { s2.wait("/c/2").await });
+        let waiter = tokio::spawn(async move {
+            match s2.begin_wait("/c/2", SETTING_WIRELESS_SECURITY).await {
+                Ok(WaitStart::Pending(mut p)) => p.resolve().await,
+                _ => None,
+            }
+        });
         tokio::time::sleep(Duration::from_millis(20)).await;
-        s.provide("/c/2", "pw2".into()).await;
+        s.provide("/c/2", SETTING_WIRELESS_SECURITY, Secret::from("pw2"))
+            .await;
         assert_eq!(waiter.await.unwrap().as_deref(), Some("pw2"));
         assert_eq!(s.take_served_psk("/c/2").await.as_deref(), Some("pw2"));
     }
@@ -519,18 +655,29 @@ mod tests {
     async fn wait_then_provide_resolves() {
         let s = SecretStore::new();
         let s2 = s.clone();
-        let waiter = tokio::spawn(async move { s2.wait("/c/1").await });
+        let waiter = tokio::spawn(async move {
+            match s2.begin_wait("/c/1", SETTING_WIRELESS_SECURITY).await {
+                Ok(WaitStart::Pending(mut p)) => p.resolve().await,
+                _ => None,
+            }
+        });
         tokio::time::sleep(Duration::from_millis(20)).await;
-        s.provide("/c/1", "pw2".into()).await;
+        s.provide("/c/1", SETTING_WIRELESS_SECURITY, Secret::from("pw2"))
+            .await;
         assert_eq!(waiter.await.unwrap().as_deref(), Some("pw2"));
     }
     #[tokio::test]
     async fn cancel_path_drops_waiter() {
         let s = SecretStore::new();
         let s2 = s.clone();
-        let waiter = tokio::spawn(async move { s2.wait("/c/9").await });
+        let waiter = tokio::spawn(async move {
+            match s2.begin_wait("/c/9", SETTING_WIRELESS_SECURITY).await {
+                Ok(WaitStart::Pending(mut p)) => p.resolve().await,
+                _ => None,
+            }
+        });
         tokio::time::sleep(Duration::from_millis(20)).await;
-        s.cancel_path("/c/9").await;
+        s.cancel_path("/c/9", SETTING_WIRELESS_SECURITY).await;
         assert_eq!(waiter.await.unwrap(), None);
     }
 
@@ -538,7 +685,12 @@ mod tests {
     async fn forget_path_resolves_a_live_waiter() {
         let s = SecretStore::new();
         let s2 = s.clone();
-        let waiter = tokio::spawn(async move { s2.wait("/c/7").await });
+        let waiter = tokio::spawn(async move {
+            match s2.begin_wait("/c/7", SETTING_WIRELESS_SECURITY).await {
+                Ok(WaitStart::Pending(mut p)) => p.resolve().await,
+                _ => None,
+            }
+        });
         tokio::time::sleep(Duration::from_millis(20)).await;
         s.forget_path("/c/7").await;
         assert_eq!(
@@ -546,5 +698,107 @@ mod tests {
             None,
             "forget must never leave NM blocked"
         );
+    }
+
+    #[tokio::test]
+    async fn waiters_are_setting_scoped() {
+        let s = SecretStore::new();
+        let s2 = s.clone();
+        let waiter = tokio::spawn(async move {
+            match s2.begin_wait("/c/5", SETTING_802_1X).await {
+                Ok(WaitStart::Pending(mut p)) => p.resolve().await,
+                _ => None,
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !s.provide("/c/5", SETTING_WIRELESS_SECURITY, Secret::from("pw-psk"))
+                .await
+        );
+        assert!(!waiter.is_finished());
+        assert!(
+            s.provide("/c/5", SETTING_802_1X, Secret::from("pw-eap"))
+                .await
+        );
+        assert_eq!(waiter.await.unwrap().as_deref(), Some("pw-eap"));
+    }
+
+    #[tokio::test]
+    async fn dead_waiters_are_swept_and_provide_queues() {
+        let s = SecretStore::new();
+        let s2 = s.clone();
+        let waiter = tokio::spawn(async move {
+            match s2.begin_wait("/c/6", SETTING_WIRELESS_SECURITY).await {
+                Ok(WaitStart::Pending(p)) => {
+                    drop(p);
+                    None::<Secret>
+                }
+                _ => None::<Secret>,
+            }
+        });
+        let _ = waiter.await;
+        assert!(
+            !s.provide("/c/6", SETTING_WIRELESS_SECURITY, Secret::from("pw6"))
+                .await
+        );
+        assert_eq!(
+            s.try_take("/c/6", SETTING_WIRELESS_SECURITY)
+                .await
+                .as_deref(),
+            Some("pw6")
+        );
+    }
+
+    #[tokio::test]
+    async fn forget_clears_rejected() {
+        let s = SecretStore::new();
+        s.provide("/c/8", SETTING_WIRELESS_SECURITY, Secret::from("pw8"))
+            .await;
+        assert_eq!(
+            s.try_take("/c/8", SETTING_WIRELESS_SECURITY)
+                .await
+                .as_deref(),
+            Some("pw8")
+        );
+        s.note_rejected("/c/8").await;
+        assert!(s.rejected("/c/8").await);
+        s.forget_path("/c/8").await;
+        assert!(!s.rejected("/c/8").await);
+    }
+
+    #[tokio::test]
+    async fn try_take_drains_older_queued_secrets() {
+        let s = SecretStore::new();
+        s.provide("/c/4", SETTING_WIRELESS_SECURITY, Secret::from("old"))
+            .await;
+        s.provide("/c/4", SETTING_WIRELESS_SECURITY, Secret::from("new"))
+            .await;
+        assert_eq!(
+            s.try_take("/c/4", SETTING_WIRELESS_SECURITY)
+                .await
+                .as_deref(),
+            Some("new")
+        );
+        assert_eq!(s.try_take("/c/4", SETTING_WIRELESS_SECURITY).await, None);
+    }
+
+    #[tokio::test]
+    async fn sibling_cancel_leaves_other_waiter() {
+        let s = SecretStore::new();
+        let s2 = s.clone();
+        let waiter = tokio::spawn(async move {
+            match s2.begin_wait("/c/11", SETTING_802_1X).await {
+                Ok(WaitStart::Pending(mut p)) => p.resolve().await,
+                _ => None,
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        s.cancel_path("/c/11", SETTING_WIRELESS_SECURITY).await;
+        assert!(!waiter.is_finished());
+        assert!(
+            s.provide("/c/11", SETTING_802_1X, Secret::from("pw-eap"))
+                .await
+        );
+        assert_eq!(waiter.await.unwrap().as_deref(), Some("pw-eap"));
     }
 }

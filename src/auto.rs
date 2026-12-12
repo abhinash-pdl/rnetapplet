@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const NUDGE_REPEAT: Duration = Duration::from_secs(30);
-const MANUAL_LEFT_WINDOW: Duration = Duration::from_secs(60);
+const MANUAL_LEFT_WINDOW: Duration = Duration::from_secs(120);
 const MAX_ATTEMPTS: u32 = 3;
 const BACKOFF: Duration = Duration::from_secs(5 * 60);
 const SUSTAINED_OUTAGE: Duration = Duration::from_secs(60);
@@ -32,12 +32,17 @@ impl Decider {
             && m.networking_enabled
             && m.wifi_enabled
             && !m.primary_wired
-            && !m.hotspot.as_ref().is_some_and(|h| h.active);
+            && !m.hotspot.as_ref().is_some_and(|h| h.active)
+            && !m.vpn_connections.iter().any(|v| v.active);
         if !eligible {
+            self.unhealthy_since = None;
+            self.last_active = None;
             return None;
         }
         if !m.no_internet {
-            self.reset();
+            self.attempts = self.attempts.saturating_sub(1);
+            self.unhealthy_since = None;
+            self.last_nudge = None;
             return None;
         }
         if m.active_ssid != self.last_active {
@@ -64,14 +69,9 @@ impl Decider {
             .or_else(|| {
                 m.aps
                     .iter()
-                    .filter(|ap| ap.saved && ap.ssid != *active)
-                    .max_by(|a, b| {
-                        a.priority
-                            .cmp(&b.priority)
-                            .then_with(|| a.strength.cmp(&b.strength))
-                    })
+                    .find(|ap| ap.saved && ap.ssid != *active)
                     .map(|ap| ap.ssid.clone())
-            })?;
+            });
         if self.blocked_until.is_some_and(|until| now < until) {
             return None;
         }
@@ -80,6 +80,7 @@ impl Decider {
             self.attempts = 0;
             return None;
         }
+        let candidate = candidate?;
         if let Some((target, when)) = &self.last_nudge
             && target == &candidate
             && now.duration_since(*when) < NUDGE_REPEAT
@@ -91,11 +92,23 @@ impl Decider {
         Some(candidate)
     }
 
-    fn reset(&mut self) {
-        self.last_nudge = None;
-        self.attempts = 0;
-        self.blocked_until = None;
-        self.unhealthy_since = None;
+    fn next_wake(&self, now: Instant) -> Instant {
+        let mut next: Option<Instant> = None;
+        let mut consider = |t: Instant| {
+            if t > now && next.is_none_or(|n| t < n) {
+                next = Some(t);
+            }
+        };
+        if let Some(since) = self.unhealthy_since {
+            consider(since + SUSTAINED_OUTAGE);
+        }
+        if let Some((_, when)) = self.last_nudge {
+            consider(when + NUDGE_REPEAT);
+        }
+        if let Some(until) = self.blocked_until {
+            consider(until);
+        }
+        next.unwrap_or_else(|| now + Duration::from_secs(30))
     }
 }
 
@@ -107,19 +120,35 @@ pub(crate) fn spawn(
     tokio::spawn(async move {
         let mut decider = Decider::new();
         loop {
-            if rx.changed().await.is_err() {
-                break;
+            let now = Instant::now();
+            let wake_in = decider.next_wake(now).saturating_duration_since(now);
+            tokio::select! {
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep(wake_in) => {}
             }
-            let m = rx.borrow().clone();
             let manual = *last_manual_disconnect.lock().await;
+            let m = rx.borrow().clone();
             let Some(ssid) = decider.decide(&m, Instant::now(), manual) else {
                 continue;
             };
+            let fresh = rx.borrow().clone();
+            if !fresh.no_internet || fresh.active_ssid != m.active_ssid {
+                continue;
+            }
             tracing::info!(ssid = %ssid.as_str(), "no-internet trigger: nudging saved network");
-            if ev_tx.send(BackendCmd::ConnectSaved(ssid)).await.is_err() {
+            if ev_tx
+                .send(BackendCmd::AutoConnectSaved(ssid))
+                .await
+                .is_err()
+            {
                 break;
             }
         }
+        tracing::info!("auto-failover task ended");
     })
 }
 
@@ -231,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_to_best_saved_by_priority() {
+    fn falls_back_to_first_saved_in_list_order() {
         let m = model(
             Some("Home"),
             true,
@@ -243,7 +272,7 @@ mod tests {
             ],
         );
         let mut d = Decider::new();
-        assert_eq!(neglected(&m, &mut d, now()).as_deref(), Some("Fast"));
+        assert_eq!(neglected(&m, &mut d, now()).as_deref(), Some("Old"));
     }
 
     #[test]
@@ -289,10 +318,12 @@ mod tests {
                 vec![ap("Home", 80, true, 0), ap("Cafe", 70, true, 10)],
             );
             m.hotspot = Some(crate::state::HotspotInfo {
+                secured: true,
                 ssid: "Rnet".into(),
                 psk: None,
                 active: true,
                 shared_radio: false,
+                pending: 0,
             });
             m
         };
@@ -349,7 +380,7 @@ mod tests {
     }
 
     #[test]
-    fn healthy_state_resets_counters() {
+    fn healthy_state_decays_counters() {
         let healthy = model(
             Some("Cafe"),
             false,
@@ -362,9 +393,93 @@ mod tests {
         d.blocked_until = Some(now() + Duration::from_secs(10));
         d.unhealthy_since = Some(now());
         d.decide(&healthy, now(), None);
-        assert_eq!(d.attempts, 0);
+        assert_eq!(d.attempts, 1);
         assert_eq!(d.last_nudge, None);
-        assert_eq!(d.blocked_until, None);
+        assert!(d.blocked_until.is_some());
         assert_eq!(d.unhealthy_since, None);
+    }
+
+    #[test]
+    fn ineligible_period_breaks_outage_episode() {
+        let outage = model(
+            Some("Cafe"),
+            true,
+            Some("Home"),
+            vec![ap("Home", 70, true, 0), ap("Cafe", 60, true, 0)],
+        );
+        let mut hotspot = outage.clone();
+        hotspot.hotspot = Some(crate::state::HotspotInfo {
+            secured: true,
+            ssid: "RnetHotspot".into(),
+            psk: None,
+            active: true,
+            shared_radio: false,
+            pending: 0,
+        });
+        let mut d = Decider::new();
+        let t0 = now();
+        assert_eq!(d.decide(&outage, t0, None), None);
+        assert_eq!(d.decide(&hotspot, t0 + Duration::from_secs(30), None), None);
+        assert_eq!(
+            d.decide(&outage, t0 + Duration::from_secs(3600), None),
+            None,
+            "stale pre-hotspot outage stamp must not bypass the sustained gate"
+        );
+        assert_eq!(
+            d.decide(
+                &outage,
+                t0 + Duration::from_secs(3600) + SUSTAINED_OUTAGE + Duration::from_secs(1),
+                None
+            )
+            .as_deref(),
+            Some("Home")
+        );
+    }
+
+    #[test]
+    fn vpn_active_suppresses_nudges() {
+        let mut m = model(
+            Some("Cafe"),
+            true,
+            Some("Home"),
+            vec![ap("Home", 70, true, 0), ap("Cafe", 60, true, 0)],
+        );
+        m.vpn_connections = Arc::from(vec![crate::state::VpnConnection {
+            id: "wg0".into(),
+            active: true,
+            path: "/org/freedesktop/NetworkManager/ActiveConnection/1".into(),
+        }]);
+        let mut d = Decider::new();
+        assert_eq!(neglected(&m, &mut d, now()), None);
+    }
+
+    #[test]
+    fn backoff_arms_even_without_candidate() {
+        let m = model(Some("Home"), true, None, vec![ap("Home", 70, true, 0)]);
+        let mut d = Decider::new();
+        d.attempts = MAX_ATTEMPTS;
+        let t0 = now();
+        assert_eq!(d.decide(&m, t0, None), None);
+        assert_eq!(
+            d.decide(&m, t0 + SUSTAINED_OUTAGE + Duration::from_secs(1), None),
+            None
+        );
+        assert!(d.blocked_until.is_some());
+    }
+
+    #[test]
+    fn fallback_candidate_is_first_saved_in_list_order() {
+        let m = model(
+            Some("Cafe"),
+            true,
+            None,
+            vec![
+                ap("Cafe", 90, true, 0),
+                ap("WeakSaved", 30, true, 0),
+                ap("StrongSaved", 95, true, 99),
+            ],
+        );
+        let mut d = Decider::new();
+        assert_eq!(neglected(&m, &mut d, now()).as_deref(), Some("WeakSaved"));
     }
 }

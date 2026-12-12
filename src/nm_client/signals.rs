@@ -2,7 +2,7 @@ use super::NmClient;
 use crate::state::{Model, ModelTx};
 use futures_core::Stream as _;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::Notify;
 use tracing::{info, warn};
@@ -50,19 +50,15 @@ impl Pending {
     fn has(&self, bit: u8) -> bool {
         self.bits.load(Ordering::Relaxed) & bit != 0
     }
-    fn take(&self) -> Option<Cmd> {
-        match self.bits.swap(0, Ordering::Relaxed) {
-            0 => None,
-            b if b & SCAN_BIT != 0 => Some(Cmd::Scan),
-            b if b & MEMBERSHIP_BIT != 0 => Some(Cmd::Membership),
-            _ => Some(Cmd::Refresh),
-        }
+    fn take(&self) -> u8 {
+        self.bits.swap(0, Ordering::Relaxed)
     }
 }
 pub struct Refresher {
     pending: Arc<Pending>,
     out: ModelTx,
     task: tokio::task::JoinHandle<()>,
+    generation: Arc<AtomicU64>,
 }
 impl Refresher {
     pub fn spawn(
@@ -72,14 +68,21 @@ impl Refresher {
         frozen: Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
         let pending = Arc::new(Pending::new());
+        let generation = Arc::new(AtomicU64::new(0));
         let task = tokio::spawn(refresh_loop(
             client.clone(),
             out.clone(),
             visible,
             frozen,
             pending.clone(),
+            generation.clone(),
         ));
-        Self { pending, out, task }
+        Self {
+            pending,
+            out,
+            task,
+            generation,
+        }
     }
     pub fn request(&self, cmd: Cmd) {
         self.pending.request(cmd);
@@ -87,6 +90,7 @@ impl Refresher {
     pub fn publish_with(&self, f: impl FnOnce(&mut Model)) -> bool {
         let mut m = self.out.borrow().as_ref().clone();
         f(&mut m);
+        self.generation.fetch_add(1, Ordering::Relaxed);
         self.out.send_replace(Arc::new(m));
         true
     }
@@ -100,9 +104,16 @@ async fn refresh_loop(
     visible: Arc<std::sync::atomic::AtomicBool>,
     frozen: Arc<std::sync::atomic::AtomicBool>,
     pending: Arc<Pending>,
+    generation: Arc<AtomicU64>,
 ) {
-    client.set_scan_inflight(true);
-    let _budget = tokio::time::timeout(CRAWL_BUDGET, crawl_then_confirm(&client, &out)).await;
+    let mut empty_drops: u32 = 0;
+    client.inc_scan();
+    let _budget = tokio::time::timeout(
+        CRAWL_BUDGET,
+        crawl_then_confirm(&client, &out, &generation, &mut empty_drops),
+    )
+    .await;
+    client.dec_scan();
     let mut last = tokio::time::Instant::now();
     let mut last_scan_req = tokio::time::Instant::now()
         .checked_sub(SCAN_MIN_INTERVAL * 2)
@@ -118,7 +129,9 @@ async fn refresh_loop(
         tokio::select! {
             _ = tokio::time::sleep(period) => {
                 let scan_frozen = frozen.load(Ordering::Relaxed);
-                paint(&client, &out, "periodic model refresh").await;
+                if !paint(&client, &out, &generation, &mut empty_drops, "periodic model refresh").await {
+                    break;
+                }
                 let hotspot_up = out
                     .borrow()
                     .hotspot
@@ -133,8 +146,8 @@ async fn refresh_loop(
             }
             _ = pending.wake.notified() => {
                 let is_visible = visible.load(Ordering::Relaxed);
-                let fast = pending.has(MEMBERSHIP_BIT) && is_visible;
-                let debounce = if fast { DEBOUNCE_FAST } else { DEBOUNCE };
+                let fast_pre = pending.has(MEMBERSHIP_BIT) && is_visible;
+                let debounce = if fast_pre { DEBOUNCE_FAST } else { DEBOUNCE };
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
                 while tokio::time::Instant::now() < deadline
                     && tokio::time::timeout(debounce, pending.wake.notified())
@@ -142,11 +155,13 @@ async fn refresh_loop(
                         .is_ok()
                 {
                 }
-                let Some(cmd) = pending.take() else {
+                let bits = pending.take();
+                if bits == 0 {
                     continue;
-                };
-                let scan = cmd == Cmd::Scan;
-                let fast = cmd == Cmd::Membership && is_visible;
+                }
+                let is_visible = visible.load(Ordering::Relaxed);
+                let scan = bits & SCAN_BIT != 0;
+                let fast = bits & MEMBERSHIP_BIT != 0 && is_visible;
                 tracing::debug!(scan, "refresh firing");
                 let scan_frozen = frozen.load(Ordering::Relaxed);
                 if !fast {
@@ -160,7 +175,9 @@ async fn refresh_loop(
                         tokio::time::sleep(gap).await;
                     }
                 }
-                paint(&client, &out, "model refresh").await;
+                if !paint(&client, &out, &generation, &mut empty_drops, "model refresh").await {
+                    break;
+                }
                 let hotspot_up = out
                     .borrow()
                     .hotspot
@@ -186,27 +203,33 @@ async fn kick_scan(
         tracing::debug!("scan skipped (NM 10s rate limit)");
         return;
     }
-    let done = tokio::time::timeout(
+    *last_req = tokio::time::Instant::now();
+    match tokio::time::timeout(
         super::SCAN_WAIT + Duration::from_secs(10),
         scan_once(client),
     )
-    .await;
-    if matches!(done, Ok(())) {
-        *last_req = tokio::time::Instant::now();
-    }
-    if done.is_err() {
-        warn!("scan exceeded its window");
-        return;
+    .await
+    {
+        Ok(true) => {}
+        Ok(false) => warn!("scan did not finish within its window"),
+        Err(_) => warn!("scan exceeded its window"),
     }
     pending.request(Cmd::Membership);
 }
 
-async fn paint(client: &NmClient, out: &ModelTx, what: &str) {
-    if tokio::time::timeout(CRAWL_BUDGET, crawl(client, out))
-        .await
-        .is_err()
-    {
-        warn!("{what} exceeded its time budget");
+async fn paint(
+    client: &NmClient,
+    out: &ModelTx,
+    generation: &AtomicU64,
+    empty_drops: &mut u32,
+    what: &str,
+) -> bool {
+    match tokio::time::timeout(CRAWL_BUDGET, crawl(client, out, generation, empty_drops)).await {
+        Ok(alive) => alive,
+        Err(_) => {
+            warn!("{what} exceeded its time budget");
+            true
+        }
     }
 }
 
@@ -223,56 +246,81 @@ fn keep_over(current: &Model, next: &Model, settling: bool) -> bool {
 }
 
 fn meta_changed(current: &Model, next: &Model) -> bool {
-    let mut probe = next.clone();
-    probe.aps = current.aps.clone();
-    *current != probe
+    current.active_ssid != next.active_ssid
+        || current.activating_ssid != next.activating_ssid
+        || current.wifi_enabled != next.wifi_enabled
+        || current.networking_enabled != next.networking_enabled
+        || current.nm_online != next.nm_online
+        || current.no_internet != next.no_internet
+        || current.primary_wired != next.primary_wired
+        || current.hotspot.as_ref().map(|h| (h.active, h.ssid.clone()))
+            != next.hotspot.as_ref().map(|h| (h.active, h.ssid.clone()))
 }
 
 fn settle_merge(current: &Model, next: Model) -> Model {
-    use std::collections::HashMap;
-    let mut union: HashMap<crate::state::Ssid, crate::state::Ap> = HashMap::new();
-    for ap in current.aps.iter() {
-        union.insert(ap.ssid.clone(), ap.clone());
-    }
-    for ap in next.aps.iter() {
-        union.insert(ap.ssid.clone(), ap.clone());
-    }
-    let mut aps: Vec<crate::state::Ap> = union.into_values().collect();
-    crate::state::sort_aps(&mut aps);
     Model {
-        aps: aps.into(),
+        aps: current.aps.clone(),
         ..next
     }
 }
 
-async fn crawl(client: &NmClient, out: &ModelTx) {
+async fn crawl(
+    client: &NmClient,
+    out: &ModelTx,
+    generation: &AtomicU64,
+    empty_drops: &mut u32,
+) -> bool {
     let t0 = std::time::Instant::now();
+    let gen0 = generation.load(Ordering::Relaxed);
+    let settling_start = client.scan_inflight();
+    let stamp_start = client.scan_completed_stamp();
     match client.refresh_model().await {
         Ok(model) => {
-            let settling = client.scan_inflight();
-            if !keep_over(&out.borrow(), &model, settling) {
-                if settling && meta_changed(&out.borrow(), &model) {
-                    let merged = settle_merge(&out.borrow(), model);
+            let settling = settling_start || client.scan_completed_stamp() != stamp_start;
+            let current = out.borrow().clone();
+            if !keep_over(&current, &model, settling) {
+                if settling && meta_changed(&current, &model) {
+                    let merged = settle_merge(&current, model);
                     if **out.borrow() == merged {
                         tracing::debug!("settled merge matches current; skipping publish");
-                        return;
+                        return true;
+                    }
+                    if generation.load(Ordering::Relaxed) != gen0 {
+                        tracing::debug!("crawl superseded by newer publish; dropping stale result");
+                        return true;
                     }
                     tracing::debug!(
                         aps = merged.aps.len(),
-                        "publishing settled merge over shrunken crawl"
+                        "publishing settled metadata over shrunken crawl"
                     );
                     if tx_outdated(out, &merged) {
                         info!(aps = merged.aps.len(), "NM model refreshed");
                     }
-                    let _ = out.send(Arc::new(merged));
-                    return;
+                    return out.send(Arc::new(merged)).is_ok();
                 }
-                tracing::debug!("dropping unsettled crawl over populated list");
-                return;
+                if model.aps.is_empty() && !current.aps.is_empty() {
+                    *empty_drops += 1;
+                    if *empty_drops < 3 {
+                        tracing::debug!(
+                            "dropping empty crawl over populated list ({empty_drops}/3)"
+                        );
+                        return true;
+                    }
+                } else {
+                    tracing::debug!("dropping unsettled crawl over populated list");
+                    return true;
+                }
             }
             if **out.borrow() == model {
                 tracing::debug!("model unchanged; skipping publish");
-                return;
+                return true;
+            }
+            if generation.load(Ordering::Relaxed) != gen0 {
+                tracing::debug!("crawl superseded by newer publish; dropping stale result");
+                return true;
+            }
+            if !model.aps.is_empty() {
+                *empty_drops = 0;
             }
             let aps = model.aps.len();
             let took = t0.elapsed();
@@ -280,29 +328,47 @@ async fn crawl(client: &NmClient, out: &ModelTx) {
                 info!(aps, "NM model refreshed");
             }
             tracing::debug!(aps, ?took, "crawl complete");
-            let _ = out.send(Arc::new(model));
+            out.send(Arc::new(model)).is_ok()
         }
-        Err(e) => warn!("NM refresh failed: {e:#}"),
+        Err(e) => {
+            warn!("NM refresh failed: {e:#}");
+            true
+        }
     }
 }
 
-async fn crawl_then_confirm(client: &NmClient, out: &ModelTx) {
+async fn crawl_then_confirm(
+    client: &NmClient,
+    out: &ModelTx,
+    generation: &AtomicU64,
+    empty_drops: &mut u32,
+) {
     if !out.borrow().aps.is_empty() {
         tokio::time::sleep(SETTLE).await;
     }
-    crawl_settled(client, out).await;
+    crawl_settled(client, out, generation, empty_drops).await;
 }
 
-async fn crawl_settled(client: &NmClient, out: &ModelTx) {
-    crawl(client, out).await;
+async fn crawl_settled(
+    client: &NmClient,
+    out: &ModelTx,
+    generation: &AtomicU64,
+    empty_drops: &mut u32,
+) {
+    crawl(client, out, generation, empty_drops).await;
     let mut previous = out.borrow().aps.len();
     for attempt in 1..=CRAWL_RETRIES {
         if previous > 0 {
             return;
         }
         tokio::time::sleep(CRAWL_BACKOFF * attempt).await;
-        let Ok(model) = client.refresh_model().await else {
-            return;
+        let model = match client.refresh_model().await {
+            Ok(m) => m,
+            Err(e) => {
+                warn!(attempt, "startup refresh failed: {e:#}");
+                previous = 0;
+                continue;
+            }
         };
         let aps = model.aps.len();
         if aps > 0 {
@@ -326,18 +392,28 @@ fn tx_outdated(out: &ModelTx, model: &Model) -> bool {
     let next_hs = model.hotspot.as_ref().map(|h| h.active).unwrap_or(false);
     cur_hs != next_hs
 }
-async fn scan_once(client: &NmClient) {
+async fn scan_once(client: &NmClient) -> bool {
     tracing::debug!("scan requested");
     match client.wifi_device_path().await {
         Ok(Some(path)) => match client.scan_and_wait(&path, super::SCAN_WAIT).await {
-            Ok(true) => tracing::debug!("scan complete"),
-            Ok(false) => warn!("scan did not finish within its window"),
-            Err(e) => warn!("scan request failed: {e:#}"),
+            Ok(true) => {
+                tracing::debug!("scan complete");
+                true
+            }
+            Ok(false) => false,
+            Err(e) => {
+                warn!("scan request failed: {e:#}");
+                false
+            }
         },
-        Ok(None) => {}
-        Err(e) => warn!("scan skipped: {e:#}"),
+        Ok(None) => false,
+        Err(e) => {
+            warn!("scan skipped: {e:#}");
+            false
+        }
     }
 }
+
 type SignalRule = (
     &'static str,
     &'static str,
@@ -397,18 +473,20 @@ pub fn spawn_signal_watcher(
     rules
         .into_iter()
         .map(|(iface, member, arg0, ns, cmd)| {
-            let conn = client.system_conn().clone();
+            let client = client.clone();
             let refresher = refresher.clone();
             tokio::spawn(async move {
                 let mut backoff = Duration::from_millis(500);
                 loop {
-                    let Some(live) = refresher.upgrade() else {
+                    if refresher.upgrade().is_none() {
                         break;
-                    };
+                    }
+                    let conn = client.system_conn().clone();
                     let rule = (|| -> anyhow::Result<MatchRule<'static>> {
                         let b = MatchRule::builder().msg_type(Type::Signal);
                         let b = b.interface(iface)?;
                         let b = b.member(member)?;
+                        let b = b.sender("org.freedesktop.NetworkManager")?;
                         let b = if let Some(a) = arg0 { b.add_arg(a)? } else { b };
                         let b = if let Some(ns) = ns {
                             b.path_namespace(ns)?
@@ -442,6 +520,9 @@ pub fn spawn_signal_watcher(
                         .await
                         .is_some()
                     {
+                        let Some(live) = refresher.upgrade() else {
+                            return;
+                        };
                         n += 1;
                         tracing::debug!(n, signal = member, "ap signal");
                         live.request(cmd);
@@ -464,7 +545,7 @@ mod tests {
         pending.request(Cmd::Membership);
         pending.request(Cmd::Scan);
         pending.request(Cmd::Refresh);
-        assert_eq!(pending.take(), Some(Cmd::Scan));
+        assert_eq!(pending.take(), SCAN_BIT | MEMBERSHIP_BIT | REFRESH_BIT);
     }
 
     #[test]
@@ -472,23 +553,23 @@ mod tests {
         let pending = Pending::new();
         pending.request(Cmd::Refresh);
         pending.request(Cmd::Membership);
-        assert_eq!(pending.take(), Some(Cmd::Membership));
+        assert_eq!(pending.take(), MEMBERSHIP_BIT | REFRESH_BIT);
     }
 
     #[test]
     fn take_consumes_the_request() {
         let pending = Pending::new();
-        assert_eq!(pending.take(), None);
+        assert_eq!(pending.take(), 0);
         pending.request(Cmd::Scan);
-        assert_eq!(pending.take(), Some(Cmd::Scan));
-        assert_eq!(pending.take(), None);
+        assert_eq!(pending.take(), SCAN_BIT);
+        assert_eq!(pending.take(), 0);
     }
 
     #[test]
     fn take_reports_plain_refresh() {
         let pending = Pending::new();
         pending.request(Cmd::Refresh);
-        assert_eq!(pending.take(), Some(Cmd::Refresh));
+        assert_eq!(pending.take(), REFRESH_BIT);
     }
 
     #[test]

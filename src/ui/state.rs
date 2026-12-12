@@ -28,6 +28,7 @@ pub struct EnterpriseDraft {
     pub key_name: String,
     pub key_bytes: Option<Vec<u8>>,
     pub key_password: String,
+    pub advanced_dirty: bool,
 }
 
 impl Default for EnterpriseDraft {
@@ -45,6 +46,7 @@ impl Default for EnterpriseDraft {
             key_name: String::new(),
             key_bytes: None,
             key_password: String::new(),
+            advanced_dirty: false,
         }
     }
 }
@@ -83,6 +85,7 @@ pub(crate) struct UiHandles {
     pub query: Rc<RefCell<String>>,
     pub expanded: Rc<RefCell<Option<Ssid>>>,
     pub errors: Rc<RefCell<HashMap<Ssid, String>>>,
+    pub vpn_errors: Rc<RefCell<HashMap<String, String>>>,
     pub focus_ssid: Rc<RefCell<Option<Ssid>>>,
     pub pw_drafts: Rc<RefCell<HashMap<Ssid, String>>>,
     pub identity_drafts: Rc<RefCell<HashMap<Ssid, String>>>,
@@ -106,12 +109,27 @@ pub(crate) struct UiHandles {
     pub hotspot_card: Rc<RefCell<Option<(gtk4::Revealer, gtk4::ListBoxRow)>>>,
     pub hotspot_closing: Rc<Cell<bool>>,
     pub hidden_error: Rc<RefCell<Option<String>>>,
+    pub hidden_error_label: Rc<RefCell<Option<gtk4::Label>>>,
+    pub hidden_pass_entry: Rc<RefCell<Option<gtk4::PasswordEntry>>>,
+    pub hidden_ssid_entry: Rc<RefCell<Option<gtk4::Entry>>>,
+    pub hidden_inflight: Rc<Cell<bool>>,
     pub hotspot_error: Rc<RefCell<Option<String>>>,
     pub hotspot_expanded: Rc<Cell<bool>>,
     pub hotspot_ssid: Rc<RefCell<String>>,
-    pub hotspot_psk: Rc<RefCell<String>>,
+    pub hotspot_psk: Rc<RefCell<crate::state::Secret>>,
+    pub hotspot_ssid_dirty: Rc<Cell<bool>>,
+    pub hotspot_psk_dirty: Rc<Cell<bool>>,
+    pub hotspot_error_label: Rc<RefCell<Option<gtk4::Label>>>,
     pub hotspot_btn: gtk4::Button,
     pub hotspot_pending: Rc<Cell<u8>>,
+    pub hotspot_pending_gen: Rc<Cell<u64>>,
+    pub shift_ticks: Rc<RefCell<HashMap<Ssid, (gtk4::ListBoxRow, gtk4::TickCallbackId)>>>,
+    pub refresh_intervals: Rc<RefCell<HashMap<Ssid, gtk4::glib::SourceId>>>,
+    pub flip_gens: Rc<RefCell<HashMap<Ssid, u64>>>,
+    pub cert_pick_pending: Rc<Cell<bool>>,
+    pub focus_map_pending: Rc<RefCell<HashSet<Ssid>>>,
+    pub empty_drops: Rc<Cell<u32>>,
+    pub blocked_timeout_pending: Rc<Cell<bool>>,
     pub speeds: Rc<RefCell<(Option<u64>, Option<u64>)>>,
     pub speed_labels: Rc<RefCell<Option<(gtk4::Label, gtk4::Label)>>>,
     pub revealers: Rc<RefCell<HashMap<Ssid, gtk4::Revealer>>>,
@@ -295,6 +313,11 @@ impl UiHandles {
             || self.eap_is_focused()
             || self.pw_hovered.get();
         let was = self.scan_frozen.swap(frozen, Ordering::Relaxed);
+        if was != frozen {
+            let _ = self
+                .cmd_tx
+                .try_send(crate::state::BackendCmd::ScanFrozen(frozen));
+        }
         tracing::debug!(frozen, expanded = ?self.expanded.borrow(), "scan lock sync");
         if was && !frozen {
             let _ = self.cmd_tx.try_send(crate::state::BackendCmd::Rescan);
@@ -388,7 +411,6 @@ impl UiHandles {
         live.extend(self.connecting.borrow().keys().cloned());
         live.extend(self.pw_attempt.borrow().iter().cloned());
         live.extend(self.unsaved_attempt.borrow().iter().cloned());
-        live.extend(self.pending_secret_paths.borrow().keys().cloned());
         self.pw_drafts.borrow_mut().retain(|k, _| live.contains(k));
         self.identity_drafts
             .borrow_mut()
@@ -411,19 +433,31 @@ pub(crate) fn shell_equivalent(a: &Model, b: &Model) -> bool {
         && a.active_ipv4 == b.active_ipv4
         && a.active_ipv6 == b.active_ipv6
         && a.active_bssid == b.active_bssid
+        && a.active_gateway == b.active_gateway
+        && a.active_dns == b.active_dns
+        && a.active_freq_mhz == b.active_freq_mhz
+        && a.active_bitrate_kbps == b.active_bitrate_kbps
+        && a.primary_wired == b.primary_wired
+        && a.vpn_connections == b.vpn_connections
         && a.nm_online == b.nm_online
         && a.no_internet == b.no_internet
         && a.wifi_enabled == b.wifi_enabled
         && a.networking_enabled == b.networking_enabled
         && a.wired == b.wired
         && UiHandles::hotspot_active(a) == UiHandles::hotspot_active(b)
-        && a.hotspot.as_ref().map(|h| (&h.ssid, &h.psk))
-            == b.hotspot.as_ref().map(|h| (&h.ssid, &h.psk))
+        && a.hotspot
+            .as_ref()
+            .map(|h| (&h.ssid, &h.psk, h.shared_radio))
+            == b.hotspot
+                .as_ref()
+                .map(|h| (&h.ssid, &h.psk, h.shared_radio))
         && (a.scanning == b.scanning || (!a.aps.is_empty() && !b.aps.is_empty()))
 }
 
-pub(crate) fn ap_layout_key(ap: &crate::state::Ap) -> (Security, bool, i32) {
-    (ap.security, ap.saved, ap.priority)
+pub(crate) fn ap_layout_key(
+    ap: &crate::state::Ap,
+) -> (Security, bool, i32, crate::nm_client::aps::Bands) {
+    (ap.security, ap.saved, ap.priority, ap.bands)
 }
 
 pub(crate) fn list_equivalent(a: &Model, b: &Model) -> bool {
@@ -434,7 +468,7 @@ pub(crate) fn list_equivalent(a: &Model, b: &Model) -> bool {
         return false;
     }
 
-    fn key_of(m: &Model) -> HashMap<&str, (Security, bool, i32)> {
+    fn key_of(m: &Model) -> HashMap<&str, (Security, bool, i32, crate::nm_client::aps::Bands)> {
         m.aps
             .iter()
             .map(|ap| (ap.ssid.as_str(), ap_layout_key(ap)))
@@ -570,19 +604,23 @@ mod tests {
         use crate::state::HotspotInfo;
         let a = Model {
             hotspot: Some(HotspotInfo {
+                secured: true,
                 ssid: "H".into(),
                 psk: Some("oldpass".into()),
                 active: true,
                 shared_radio: false,
+                pending: 0,
             }),
             ..model(vec![])
         };
         let b = Model {
             hotspot: Some(HotspotInfo {
+                secured: true,
                 ssid: "H".into(),
                 psk: Some("newpass".into()),
                 active: true,
                 shared_radio: false,
+                pending: 0,
             }),
             ..model(vec![])
         };

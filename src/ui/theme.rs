@@ -39,23 +39,11 @@ fn theme_named(needle: &str, slot: &'static std::thread::LocalKey<Cell<Option<bo
 }
 
 pub(crate) fn signal_step(strength: u8) -> &'static str {
-    match strength {
-        0..=5 => "none",
-        6..=30 => "weak",
-        31..=55 => "ok",
-        56..=80 => "good",
-        _ => "excellent",
-    }
+    ["none", "weak", "ok", "good", "excellent"][step_index(strength)]
 }
 
 pub(crate) fn bar_count(strength: u8) -> usize {
-    match strength {
-        0..=5 => 0,
-        6..=30 => 1,
-        31..=55 => 2,
-        56..=80 => 3,
-        _ => 4,
-    }
+    step_index(strength)
 }
 
 fn lookup_ok(name: &str) -> bool {
@@ -83,8 +71,8 @@ pub(crate) fn themed_icon(candidates: &[&str]) -> String {
         let v = candidates
             .iter()
             .find(|n| has(n))
-            .or_else(|| candidates.first())
-            .unwrap_or(&"network-wireless-symbolic")
+            .copied()
+            .unwrap_or("network-wireless-symbolic")
             .to_string();
         c.borrow_mut().insert(key, v.clone());
         v
@@ -161,10 +149,10 @@ pub(crate) fn custom_lock() -> gtk4::Widget {
     area.set_content_width(12);
     area.set_content_height(12);
     area.add_css_class("rnet-lock-badge");
-    area.set_halign(gtk4::Align::Start);
-    area.set_valign(gtk4::Align::Start);
-    area.set_margin_top(23);
-    area.set_margin_start(14);
+    area.set_halign(gtk4::Align::End);
+    area.set_valign(gtk4::Align::End);
+    area.set_margin_bottom(0);
+    area.set_margin_end(0);
     area.set_draw_func(|w, cr, _width, _height| {
         let fg = w.color();
         cr.set_source_rgba(
@@ -320,5 +308,12 @@ mod tests {
         assert_eq!(bar_count(31), 2);
         assert_eq!(bar_count(56), 3);
         assert_eq!(bar_count(100), 4);
+        let mut prev = 0;
+        for s in 0..=255u8 {
+            let b = bar_count(s);
+            assert!(b >= prev, "non-monotonic at {s}");
+            assert_eq!(b, step_index(s));
+            prev = b;
+        }
     }
 }

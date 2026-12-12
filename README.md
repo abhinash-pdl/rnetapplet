@@ -46,13 +46,13 @@ VPNs, QR-code connect, and connection details.
   if a connect attempt fails, the previous network is re-activated
   automatically
 - Connected details: IPv4, IPv6, gateway, DNS, band, BSSID, device, live up/down speeds
-- Wi-Fi and airplane-mode toggles, wired connection status
+- Wi-Fi and all-networking (airplane) toggles, wired connection status
 - Hotspot creation (with name and password)
 - QR-code connect from a webcam or an image file
 - Desktop notifications on connect/disconnect
 - Settings shortcut that opens the system `nm-connection-editor`
 - Tray icon follows the icon theme and the real state: signal, wired,
-  hotspot, disconnected, no-internet, airplane mode
+  hotspot, disconnected, no-internet, networking off
 - Saved VPN connections listed with connect/disconnect
 - Manual rescan button plus automatic live updates
 
@@ -124,19 +124,19 @@ install it:
 
 ```sh
 curl -LO \
-  https://github.com/abhinash-pdl/rnetapplet/releases/download/v1.2.1/rnetapplet-1.2.1-x86_64-linux.tar.gz
+  https://github.com/abhinash-pdl/rnetapplet/releases/download/v1.2.2/rnetapplet-1.2.2-x86_64-linux.tar.gz
 curl -LO \
-  https://github.com/abhinash-pdl/rnetapplet/releases/download/v1.2.1/rnetapplet-1.2.1-x86_64-linux.tar.gz.sha256
-sha256sum -c rnetapplet-1.2.1-x86_64-linux.tar.gz.sha256
-tar xzf rnetapplet-1.2.1-x86_64-linux.tar.gz
-cd rnetapplet-1.2.1-x86_64-linux
+  https://github.com/abhinash-pdl/rnetapplet/releases/download/v1.2.2/rnetapplet-1.2.2-x86_64-linux.tar.gz.sha256
+sha256sum -c rnetapplet-1.2.2-x86_64-linux.tar.gz.sha256
+tar xzf rnetapplet-1.2.2-x86_64-linux.tar.gz
+cd rnetapplet-1.2.2-x86_64-linux
 sudo install -Dm755 rnetapplet /usr/bin/rnetapplet
 sudo install -Dm755 rnetapplet-popup /usr/bin/rnetapplet-popup
 sudo install -Dm644 rnetapplet.desktop /usr/share/applications/rnetapplet.desktop
 sudo install -Dm644 rnetapplet.service /usr/lib/systemd/user/rnetapplet.service
 ```
 
-On 64-bit ARM machines, use the `rnetapplet-1.2.1-aarch64-linux.tar.gz`
+On 64-bit ARM machines, use the `rnetapplet-1.2.2-aarch64-linux.tar.gz`
 asset from the same release instead (same steps, same checksum flow with
 its own `.sha256` file).
 
@@ -156,7 +156,7 @@ window to open.
 git clone https://github.com/abhinash-pdl/rnetapplet
 cd rnetapplet
 make build-release
-sudo make install    # installs to /usr/local by default, honours PREFIX/DESTDIR
+sudo make install    # installs to /usr by default, honours PREFIX/DESTDIR
 ```
 
 `make install` installs:
@@ -249,10 +249,10 @@ Hyprland: the same command in `exec-once`).
 
 - Left-click the tray icon to open or close the popup.
 - Click anywhere outside the popup to dismiss it.
-- Right-click the tray icon for the context menu (Open, Wi-Fi, Quit).
-- Click a saved or open network to connect immediately.
-- Click the chevron or the Connect button on a secured network to reveal an
-  inline password field.
+- Right-click the tray icon for the context menu (Open, Enable Wi-Fi, Rescan, Start/Stop Hotspot when a hotspot is saved or active, Quit).
+- Click a network row (or its chevron) to expand its details.
+- Use the row's Connect button to connect: saved and open networks connect
+  immediately; secured networks reveal an inline password field first.
 
 Command-line helpers:
 
@@ -263,20 +263,28 @@ rnetapplet --wifi on|off     # toggle the Wi-Fi radio, then exit
 rnetapplet --connect-saved "SSID"
 ```
 
+Environment variables: `RUST_LOG` (log filter, default `info`),
+`RNETAPPLET_NO_AUTO_FAILOVER=1` (disable the no-internet failover nudge),
+`RNETAPPLET_POPUP_IDLE_SECS` (popup idle exit timeout, default 180;
+0 disables), `RNETAPPLET_WAYLAND_DISPLAY` (force the Wayland socket the
+popup child connects to), and `RNETAPPLET_TRACE=1` (per-frame animation
+tracing).
+
 ## Memory
 
 The applet is two processes so the always-on part stays lean:
 
 | Process | Measured RSS | Notes |
 |---|---|---|
-| `rnetapplet` (tray daemon) | ~14 MB | Links 5 shared libraries; no GTK. Target: stay under 30 MB. |
-| `rnetapplet-popup` (window) | ~100 MB while open | Mostly the shared GTK stack (~65 MB, shared with every GTK app); ~41 MB proportional set size. On close it hides and is reused for instant opens, then exits after the idle timeout (180 s by default) so the memory is reclaimed. |
+| `rnetapplet` (tray daemon) | ~11–14 MB | Links 5 shared libraries; no GTK. Target: stay under 30 MB. |
+| `rnetapplet-popup` (window, prewarmed) | ~55 MB | Hidden and ready for instant opens; ~35 MB proportional set size (PSS), since most of the footprint is the GTK stack shared with every other GTK app. |
+| `rnetapplet-popup` (window, open) | ~76 MB | After the first open it stays ~76 MB while reused; on close it hides, and exits after the idle timeout (180 s by default) so the memory is reclaimed. |
 
-Measured on Arch Linux (`grep VmRSS /proc/$(pgrep -x rnetapplet)/status`;
-proportional size via `/proc/<pid>/smaps` `Pss` lines). The tray keeps a
-jemalloc allocator tuned for prompt release (1 MB thread cache, 1 s dirty
-decay, no transparent hugepages) and logs its breakdown every 5 minutes
-(`journalctl --user -u rnetapplet | grep "allocator stats"`).
+Measured on Arch Linux, 2026-12-12 (`grep VmRSS /proc/<pid>/status`;
+proportional size via `/proc/<pid>/smaps_rollup` `Pss` line). The tray
+keeps a jemalloc allocator tuned for prompt release (250 ms dirty decay,
+immediate muzzy decay, no transparent hugepages) and logs its breakdown
+every 5 minutes (`journalctl --user -u rnetapplet | grep "allocator stats"`).
 
 ## Troubleshooting
 

@@ -26,7 +26,9 @@ install: build-release
 	install -Dm755 target/release/$(BIN) $(BINDIR)/$(BIN)
 	install -Dm755 target/release/$(POPUP_BIN) $(BINDIR)/$(POPUP_BIN)
 	install -Dm644 packaging/rnetapplet.desktop $(APPDIR)/rnetapplet.desktop
-	install -Dm644 packaging/rnetapplet.service $(UNITDIR)/rnetapplet.service
+	mkdir -p $(UNITDIR)
+	sed 's|/usr/bin/rnetapplet|$(PREFIX)/bin/rnetapplet|g' packaging/rnetapplet.service > $(UNITDIR)/rnetapplet.service
+	chmod 644 $(UNITDIR)/rnetapplet.service
 
 uninstall:
 	rm -f $(BINDIR)/$(BIN)

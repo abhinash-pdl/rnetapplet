@@ -3,6 +3,7 @@ pub mod connect;
 pub mod details;
 pub mod hotspot;
 pub mod known;
+pub mod profile_shape;
 pub mod profiles;
 pub mod radio;
 pub mod signals;
@@ -11,7 +12,7 @@ use crate::state::{Ap, Model, Ssid, VpnConnection};
 use anyhow::{Context, Result};
 use rusty_network_manager::{ActiveProxy, DeviceProxy, NetworkManagerProxy, WirelessProxy};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use zbus::Connection;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
@@ -28,12 +29,6 @@ pub const DBUS_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 const STALE_TOLERANCE_SECS: u64 = 60;
 const NM_SCAN_MS_PER_SEC: u64 = 1000;
 const STALE_MISS_LIMIT: u32 = 3;
-
-pub fn boottime_secs() -> Option<u64> {
-    let uptime = std::fs::read_to_string("/proc/uptime").ok()?;
-    let secs = uptime.split_whitespace().next()?;
-    secs.split('.').next()?.parse().ok()
-}
 
 pub fn is_ghost(last_seen: u64, scan_completed: u64, tolerance: u64) -> bool {
     last_seen > 0 && scan_completed > 0 && last_seen.saturating_add(tolerance) < scan_completed
@@ -91,16 +86,19 @@ where
     R: Send + 'static,
 {
     let mut set = tokio::task::JoinSet::new();
-    for item in batch.drain(..) {
+    for (i, item) in batch.drain(..).enumerate() {
         let task = f.clone();
-        set.spawn(async move { task(item).await });
+        set.spawn(async move { (i, task(item).await) });
     }
+    let mut results: Vec<(usize, R)> = Vec::new();
     while let Some(done) = set.join_next().await {
         match done {
-            Ok(value) => out.push(value),
+            Ok(pair) => results.push(pair),
             Err(e) => tracing::warn!("bounded task failed: {e}"),
         }
     }
+    results.sort_by_key(|(i, _)| *i);
+    out.extend(results.into_iter().map(|(_, v)| v));
 }
 pub type ProfileIndex = (
     Vec<VpnConnection>,
@@ -117,8 +115,11 @@ pub struct NmClient {
     popup_visible: std::sync::Arc<std::sync::atomic::AtomicBool>,
     conn_bad_since: tokio::sync::Mutex<Option<Instant>>,
     stale_misses: tokio::sync::Mutex<std::collections::HashMap<String, u32>>,
-    scan_inflight: Arc<AtomicBool>,
+    scan_inflight: Arc<AtomicUsize>,
+    scan_completed_at: tokio::sync::Mutex<Option<Instant>>,
+    connected_save_lock: tokio::sync::Mutex<()>,
     hotspot_expected_ssid: tokio::sync::Mutex<Option<String>>,
+    hotspot_psk_cache: tokio::sync::Mutex<Option<(String, String)>>,
 }
 impl NmClient {
     pub async fn connect() -> Result<Self> {
@@ -140,8 +141,11 @@ impl NmClient {
             popup_visible: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             conn_bad_since: tokio::sync::Mutex::new(None),
             stale_misses: tokio::sync::Mutex::new(std::collections::HashMap::new()),
-            scan_inflight: Arc::new(AtomicBool::new(false)),
+            scan_inflight: Arc::new(AtomicUsize::new(0)),
+            scan_completed_at: tokio::sync::Mutex::new(None),
+            connected_save_lock: tokio::sync::Mutex::new(()),
             hotspot_expected_ssid: tokio::sync::Mutex::new(None),
+            hotspot_psk_cache: tokio::sync::Mutex::new(None),
         })
     }
     pub fn system_conn(&self) -> &Connection {
@@ -151,22 +155,51 @@ impl NmClient {
         self.popup_visible.clone()
     }
     pub fn scan_inflight(&self) -> bool {
-        self.scan_inflight.load(Ordering::Relaxed)
+        self.scan_inflight.load(Ordering::Relaxed) > 0
     }
-    pub fn set_scan_inflight(&self, value: bool) {
-        self.scan_inflight.store(value, Ordering::Relaxed);
+    pub fn inc_scan(&self) {
+        self.scan_inflight.fetch_add(1, Ordering::Relaxed);
     }
-    pub fn scan_completed_recently(&self, within_secs: u64) -> bool {
-        let completed = self.scan_completed.load(Ordering::Relaxed);
-        boottime_secs()
-            .map(|now| completed > 0 && now.saturating_sub(completed) <= within_secs)
-            .unwrap_or(false)
+    pub fn dec_scan(&self) {
+        loop {
+            let v = self.scan_inflight.load(Ordering::Relaxed);
+            if v == 0 {
+                break;
+            }
+            if self
+                .scan_inflight
+                .compare_exchange_weak(v, v - 1, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                break;
+            }
+        }
+    }
+    pub fn scan_completed_stamp(&self) -> u64 {
+        self.scan_completed.load(Ordering::Relaxed)
+    }
+    pub async fn scan_completed_recently(&self, within_secs: u64) -> bool {
+        let at = *self.scan_completed_at.lock().await;
+        at.is_some_and(|t| t.elapsed() <= Duration::from_secs(within_secs))
     }
     pub async fn set_hotspot_expected_ssid(&self, ssid: Option<String>) {
         *self.hotspot_expected_ssid.lock().await = ssid;
     }
     pub async fn hotspot_expected(&self) -> Option<String> {
         self.hotspot_expected_ssid.lock().await.clone()
+    }
+    pub async fn remember_hotspot_psk(&self, ssid: &str, psk: &str) {
+        if !psk.is_empty() {
+            *self.hotspot_psk_cache.lock().await = Some((ssid.to_string(), psk.to_string()));
+        }
+    }
+    pub async fn cached_hotspot_psk(&self, ssid: &str) -> Option<String> {
+        self.hotspot_psk_cache
+            .lock()
+            .await
+            .as_ref()
+            .filter(|(s, _)| s == ssid)
+            .map(|(_, p)| p.clone())
     }
     pub async fn mark_connected(&self, ssid: &str) {
         let snapshot = {
@@ -176,9 +209,10 @@ impl NmClient {
             }
             set.clone()
         };
-        let _ = tokio::task::spawn_blocking(move || known::save(&snapshot))
-            .await
-            .inspect_err(|e| tracing::warn!("connected-list save task panicked: {e:#}"));
+        let _save_guard = self.connected_save_lock.lock().await;
+        if let Err(e) = tokio::task::spawn_blocking(move || known::save(&snapshot)).await {
+            tracing::warn!("connected-list save task panicked: {e:#}");
+        }
         tracing::info!(ssid, "network marked as previously connected");
     }
     pub async fn version(&self) -> Result<String> {
@@ -207,29 +241,34 @@ impl NmClient {
         timeout: Duration,
     ) -> Result<bool> {
         struct ScanGuard<'a> {
-            flag: &'a Arc<AtomicBool>,
+            client: &'a NmClient,
         }
         impl Drop for ScanGuard<'_> {
             fn drop(&mut self) {
-                self.flag.store(false, Ordering::Relaxed);
+                self.client.dec_scan();
             }
         }
-        self.scan_inflight.store(true, Ordering::Relaxed);
-        let _guard = ScanGuard {
-            flag: &self.scan_inflight,
-        };
+        self.inc_scan();
+        let _guard = ScanGuard { client: self };
         let wifi = WirelessProxy::new_from_path(wifi_path.clone(), self.system_conn()).await?;
-        let before = wifi.last_scan().await.unwrap_or(0);
+        let before = match wifi.last_scan().await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!("could not read last scan time: {e:#}");
+                return Ok(false);
+            }
+        };
         if let Err(e) = wifi.request_scan(std::collections::HashMap::new()).await {
             tracing::warn!("NM rejected scan request: {e:#}");
+            return Ok(false);
         }
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let now = wifi.last_scan().await.unwrap_or(0);
-            if now > 0 && now != before {
-                if let Some(done) = boottime_secs() {
-                    self.scan_completed.store(done, Ordering::Relaxed);
-                }
+            if now > before {
+                self.scan_completed
+                    .store(now as u64 / NM_SCAN_MS_PER_SEC, Ordering::Relaxed);
+                *self.scan_completed_at.lock().await = Some(Instant::now());
                 return Ok(true);
             }
             if tokio::time::Instant::now() >= deadline {
@@ -238,6 +277,7 @@ impl NmClient {
             tokio::time::sleep(SCAN_POLL).await;
         }
     }
+
     pub async fn list_aps(&self, wifi_path: &OwnedObjectPath) -> Result<Vec<Ap>> {
         let Some(wifi) = uncached_proxy!(WirelessProxy, self.system_conn(), wifi_path.clone())
         else {
@@ -246,10 +286,11 @@ impl NmClient {
         if let Ok(stamp) = wifi.last_scan().await
             && stamp > 0
         {
-            self.scan_completed.fetch_max(
-                stamp as u64 / NM_SCAN_MS_PER_SEC,
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            let secs = stamp as u64 / NM_SCAN_MS_PER_SEC;
+            let prev = self.scan_completed.swap(secs, Ordering::Relaxed);
+            if secs > prev {
+                *self.scan_completed_at.lock().await = Some(Instant::now());
+            }
         }
         let ap_paths = wifi.get_all_access_points().await.unwrap_or_default();
         if ap_paths.is_empty() {
@@ -263,10 +304,7 @@ impl NmClient {
         })
         .await;
         let completed = self.scan_completed.load(Ordering::Relaxed);
-        let fresh = completed > 0
-            && boottime_secs()
-                .map(|now| now.saturating_sub(completed) <= STALE_HORIZON.as_secs())
-                .unwrap_or(false);
+        let fresh = completed > 0 && self.scan_completed_recently(STALE_HORIZON.as_secs()).await;
         tracing::debug!(completed, fresh, "stale filter state");
         let index = self.profile_index().await;
         let saved = &index.1;
@@ -275,26 +313,44 @@ impl NmClient {
         if !fresh {
             self.stale_misses.lock().await.clear();
         }
-        let mut by_ssid: std::collections::HashMap<String, Ap> = std::collections::HashMap::new();
-        for props in rows.into_iter().flatten() {
-            let Some(ssid) = props.ssid else { continue };
-            let ghost = fresh && is_ghost(props.last_seen, completed, STALE_TOLERANCE_SECS);
-            if ghost {
-                let mut misses = self.stale_misses.lock().await;
+        let rows: Vec<ApProps> = rows.into_iter().flatten().collect();
+        let mut ghost_ssids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut fresh_ssids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if fresh {
+            for props in &rows {
+                let Some(ssid) = props.ssid.as_ref() else {
+                    continue;
+                };
+                if is_ghost(props.last_seen, completed, STALE_TOLERANCE_SECS) {
+                    ghost_ssids.insert(ssid.clone());
+                } else {
+                    fresh_ssids.insert(ssid.clone());
+                }
+            }
+        }
+        let mut prune: std::collections::HashSet<String> = std::collections::HashSet::new();
+        {
+            let mut misses = self.stale_misses.lock().await;
+            for ssid in &fresh_ssids {
+                misses.remove(ssid);
+            }
+            for ssid in ghost_ssids.difference(&fresh_ssids) {
                 let count = misses.entry(ssid.clone()).or_default();
                 *count += 1;
-                if prune_ghost(ghost, fresh, *count) {
-                    tracing::debug!(
-                        ssid = %ssid,
-                        last_seen = props.last_seen,
-                        completed,
-                        misses = *count,
-                        "pruning stale ap"
-                    );
-                    continue;
+                if prune_ghost(true, fresh, *count) {
+                    tracing::debug!(ssid = %ssid, completed, misses = *count, "pruning stale ap");
+                    prune.insert(ssid.clone());
                 }
-            } else if fresh {
-                self.stale_misses.lock().await.remove(&ssid);
+            }
+            for ssid in &prune {
+                misses.remove(ssid);
+            }
+        }
+        let mut by_ssid: std::collections::HashMap<String, Ap> = std::collections::HashMap::new();
+        for props in rows {
+            let Some(ssid) = props.ssid else { continue };
+            if prune.contains(&ssid) {
+                continue;
             }
             let is_saved = saved.contains_key(&ssid);
             match by_ssid.get_mut(&ssid) {
@@ -335,24 +391,34 @@ impl NmClient {
         *self.profiles.lock().await = None;
     }
     pub async fn profile_index(&self) -> Arc<ProfileIndex> {
-        let mut cached = self.profiles.lock().await;
-        if let Some((at, data)) = cached.as_ref()
-            && at.elapsed() < PROFILE_TTL
         {
-            return data.clone();
+            let cached = self.profiles.lock().await;
+            if let Some((at, data)) = cached.as_ref()
+                && at.elapsed() < PROFILE_TTL
+            {
+                return data.clone();
+            }
         }
-        let fresh = self.profile_index_uncached().await;
+        let (fresh, complete) = self.profile_index_uncached().await;
         let fresh = Arc::new(fresh);
-        *cached = Some((Instant::now(), fresh.clone()));
-        fresh
+        if complete {
+            *self.profiles.lock().await = Some((Instant::now(), fresh.clone()));
+            return fresh;
+        }
+        let cached = self.profiles.lock().await;
+        match cached.as_ref() {
+            Some((_, data)) => data.clone(),
+            None => fresh,
+        }
     }
-    async fn profile_index_uncached(&self) -> ProfileIndex {
+
+    async fn profile_index_uncached(&self) -> (ProfileIndex, bool) {
         let Ok(settings) = rusty_network_manager::SettingsProxy::new(self.system_conn()).await
         else {
-            return (Vec::new(), Default::default(), Default::default());
+            return ((Vec::new(), Default::default(), Default::default()), false);
         };
         let Ok(paths) = settings.list_connections().await else {
-            return (Vec::new(), Default::default(), Default::default());
+            return ((Vec::new(), Default::default(), Default::default()), false);
         };
         let conn = self.system.clone();
         let details = map_bounded(paths, move |path| {
@@ -368,8 +434,15 @@ impl NmClient {
         let mut vpns = Vec::new();
         let mut saved = std::collections::HashMap::new();
         let mut timestamps = std::collections::HashMap::new();
+        let mut complete = true;
         for (path, map, unsaved) in details {
-            let Some(map) = map else { continue };
+            let Some(map) = map else {
+                complete = false;
+                continue;
+            };
+            if unsaved.is_none() {
+                complete = false;
+            }
             let kind = map
                 .get("connection")
                 .and_then(|c| c.get("type"))
@@ -398,7 +471,7 @@ impl NmClient {
                     if profiles::is_hotspot_profile(&map) {
                         continue;
                     }
-                    if unsaved {
+                    if unsaved != Some(false) {
                         continue;
                     }
                     if let Some(ssid) = profiles::wireless_ssid(&map) {
@@ -411,7 +484,7 @@ impl NmClient {
                 _ => {}
             }
         }
-        (vpns, saved, timestamps)
+        ((vpns, saved, timestamps), complete)
     }
     pub async fn active_vpn_ids(&self) -> std::collections::HashSet<String> {
         let Ok(actives) = self.nm.active_connections().await else {
@@ -447,7 +520,7 @@ impl NmClient {
         Ok(self
             .active_wifi_snapshot()
             .await
-            .map(|(_, ssid)| ssid.into()))
+            .map(|(_, ssid, _)| ssid.into()))
     }
     pub async fn activating_ssid(&self) -> Result<Option<Ssid>> {
         let actives = self.nm.active_connections().await.unwrap_or_default();
@@ -476,14 +549,20 @@ impl NmClient {
         Ok(self.profile_index().await.0.clone())
     }
     pub async fn refresh_model(&self) -> Result<Model> {
-        let (wifi_enabled, networking_enabled) =
-            match tokio::try_join!(self.nm.wireless_enabled(), self.nm.networking_enabled()) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    tracing::warn!("NM radio state query failed: {e:#}");
-                    (true, true)
-                }
-            };
+        let wifi_enabled = match self.nm.wireless_enabled().await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!("NM wireless_enabled query failed: {e:#}");
+                true
+            }
+        };
+        let networking_enabled = match self.nm.networking_enabled().await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!("NM networking_enabled query failed: {e:#}");
+                true
+            }
+        };
         let (connectivity, connectivity_check, primary_type) = match tokio::try_join!(
             self.nm.connectivity(),
             self.nm.connectivity_check_enabled(),
@@ -512,13 +591,6 @@ impl NmClient {
             .collect();
         saved_ssids.sort();
         tracing::debug!(count = saved_ssids.len(), "saved profiles");
-        let visible_ssids: std::collections::HashSet<Ssid> =
-            aps.iter().map(|ap| ap.ssid.clone()).collect();
-        let last_good = saved_ssids
-            .iter()
-            .filter(|ssid| visible_ssids.contains(*ssid))
-            .max_by_key(|ssid| timestamps.get(ssid.as_str()).copied().unwrap_or(0))
-            .cloned();
         let net = details::active_details(self, wifi_path.clone()).await;
         let wired = details::wired_status(self).await;
         let hotspot = details::hotspot_status(self).await.unwrap_or(None);
@@ -535,6 +607,18 @@ impl NmClient {
             }
             aps.retain(|ap| ap.ssid.as_str() != expected.as_str());
         }
+        let visible_ssids: std::collections::HashSet<Ssid> =
+            aps.iter().map(|ap| ap.ssid.clone()).collect();
+        let last_good = saved_ssids
+            .iter()
+            .filter(|ssid| visible_ssids.contains(*ssid))
+            .max_by_key(|ssid| {
+                (
+                    timestamps.get(ssid.as_str()).copied().unwrap_or(0),
+                    saved_profiles.get(ssid.as_str()).copied().unwrap_or(0),
+                )
+            })
+            .cloned();
         Ok(Model {
             aps: aps.into(),
             active_ssid,
@@ -551,7 +635,7 @@ impl NmClient {
             hotspot,
             wifi_enabled,
             networking_enabled,
-            nm_online: true,
+            nm_online: self.nm.version().await.is_ok(),
             no_internet: {
                 let raw_bad = connectivity_check && matches!(connectivity, 1..=3);
                 let mut guard = self.conn_bad_since.lock().await;
@@ -567,7 +651,7 @@ impl NmClient {
             primary_wired: primary_type == "802-3-ethernet",
             vpn_connections: vpn_connections.into(),
             last_good,
-            scanning: self.scan_inflight.load(Ordering::Relaxed),
+            scanning: self.scan_inflight(),
         })
     }
 }
@@ -621,7 +705,10 @@ async fn ap_props(conn: &Connection, path: &OwnedObjectPath) -> Option<ApProps> 
 pub(crate) fn bytes_to_ssid(v: &OwnedValue) -> Option<String> {
     match &**v {
         Value::Array(arr) => {
-            let bytes: Vec<u8> = arr.iter().filter_map(|b| u8::try_from(b).ok()).collect();
+            let bytes: Vec<u8> = arr
+                .iter()
+                .map(|b| u8::try_from(b).ok())
+                .collect::<Option<Vec<u8>>>()?;
             aps::decode_ssid(&bytes)
         }
         _ => None,
@@ -635,31 +722,28 @@ pub(crate) async fn get_settings(
     let proxy = uncached_proxy!(SettingsConnectionProxy, conn, path.clone())?;
     proxy.get_settings().await.ok()
 }
-pub(crate) async fn profile_unsaved(conn: &Connection, path: &OwnedObjectPath) -> bool {
+pub(crate) async fn profile_unsaved(conn: &Connection, path: &OwnedObjectPath) -> Option<bool> {
     use zbus::fdo::PropertiesProxy;
     use zbus::names::InterfaceName;
-    let Ok(builder) = PropertiesProxy::builder(conn)
+    let builder = PropertiesProxy::builder(conn)
         .destination("org.freedesktop.NetworkManager")
-        .and_then(|b| b.path(path.clone()))
-    else {
-        return false;
-    };
-    let Ok(props) = builder
+        .ok()?
+        .path(path.clone())
+        .ok()?;
+    let props = builder
         .cache_properties(zbus::proxy::CacheProperties::No)
         .build()
         .await
-    else {
-        return false;
-    };
-    let Ok(iface) = InterfaceName::try_from("org.freedesktop.NetworkManager.Settings.Connection")
-    else {
-        return false;
-    };
-    let Ok(value) = props.get(iface, "Unsaved").await else {
-        return false;
-    };
-    matches!(&*value, Value::Bool(true))
+        .ok()?;
+    let iface =
+        InterfaceName::try_from("org.freedesktop.NetworkManager.Settings.Connection").ok()?;
+    let value = props.get(iface, "Unsaved").await.ok()?;
+    match &*value {
+        Value::Bool(b) => Some(*b),
+        _ => None,
+    }
 }
+
 pub(crate) async fn saved_profile_path(
     conn: &Connection,
     ssid: &str,
@@ -727,7 +811,7 @@ pub(crate) async fn active_hotspot_profile(
         }
     })
     .await;
-    for (path, map, id_match) in wifi.into_iter().flatten() {
+    for (path, map, _) in wifi.iter().flatten() {
         if let Some(map) = map.as_ref() {
             let is_ap = map
                 .get("802-11-wireless")
@@ -735,18 +819,20 @@ pub(crate) async fn active_hotspot_profile(
                 .map(|v| matches!(&**v, Value::Str(s) if s.as_str() == "ap"))
                 .unwrap_or(false);
             if is_ap {
-                return Ok(Some((path, map.clone())));
+                return Ok(Some((path.clone(), map.clone())));
             }
         }
-        if id_match {
+    }
+    for (path, _, id_match) in wifi.iter().flatten() {
+        if *id_match {
             let mut wireless = std::collections::HashMap::new();
             wireless.insert(
                 "mode".to_string(),
-                OwnedValue::try_from(Value::new("ap")).expect("static str encodes"),
+                OwnedValue::try_from(Value::new("ap")).context("static str encodes")?,
             );
             let mut map = std::collections::HashMap::new();
             map.insert("802-11-wireless".to_string(), wireless);
-            return Ok(Some((path, map)));
+            return Ok(Some((path.clone(), map)));
         }
     }
     Ok(None)
@@ -806,11 +892,5 @@ mod ghost_tests {
         assert!(!prune_ghost(true, false, 99));
         assert!(!prune_ghost(false, true, 99));
         assert!(!prune_ghost(false, false, 99));
-    }
-
-    #[test]
-    fn boottime_is_plausible() {
-        let secs = boottime_secs().expect("boottime");
-        assert!(secs < 100_000_000, "uptime should stay well below epoch");
     }
 }

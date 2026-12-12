@@ -1,11 +1,11 @@
-mod appearance;
 pub(crate) mod child;
+pub(crate) mod enterprise;
 mod hidden;
 mod hotspot;
 mod list;
 mod notify;
 pub(crate) mod placement;
-mod row;
+pub(crate) mod row;
 mod state;
 mod theme;
 mod vpn;
@@ -49,9 +49,7 @@ window.rnet-window, window.rnet-window > .background, window.rnet-window:backdro
     box-shadow: 0 8px 28px 0 rgba(0, 0, 0, 0.38);
 }
  .rnet-window list, .rnet-window listview { background-color: transparent; }
- .rnet-window scrolledwindow > overshoot { background: transparent; box-shadow: none; }
- .rnet-window image { opacity: 1; }
- .rnet-header { padding: 2px 2px 6px; }
+ .rnet-window scrolledwindow > overshoot { background: transparent; box-shadow: none; } .rnet-header { padding: 2px 2px 6px; }
  .rnet-title { margin: 0; font-weight: 700; font-size: 1.08em; }
  .rnet-window spinner { color: @theme_fg_color; }
  .rnet-hbtn {
@@ -99,13 +97,9 @@ window.rnet-window, window.rnet-window > .background, window.rnet-window:backdro
      font-size: 0.78em;
      font-weight: 700;
  }
- .rnet-popover { padding: 14px; }
- .rnet-hotspot-key { font-family: monospace; }
- .rnet-status { padding-top: 6px; }
- .error { color: @error_color; }
+    .error { color: @error_color; }
  .disconnect-label { color: @error_color; }
- .rnet-social-row { background-image: none; }
-.rnet-qr { padding-left: 10px; padding-right: 10px; }
+ .rnet-qr { padding-left: 10px; padding-right: 10px; }
 .rnet-toolbar { padding: 2px 0 6px; }
 .rnet-hotspot-toggle { border-radius: 999px; padding: 0; }
 .rnet-hotspot-toggle.active {
@@ -200,6 +194,12 @@ fn scale_limits(scale: i32) -> (i32, i32, i32) {
     )
 }
 
+fn fitted_heights(rows_natural: i32, chrome: i32, min_list: i32, max_h: i32) -> (i32, i32) {
+    let room = (max_h - chrome).max(0);
+    let list_h = rows_natural.clamp(min_list.min(room), room);
+    ((chrome + list_h).min(max_h), list_h)
+}
+
 pub(crate) fn measure_popup(
     card: &gtk4::Box,
     list_scroll: &gtk4::ScrolledWindow,
@@ -215,13 +215,17 @@ pub(crate) fn measure_popup(
             "popup content wants more width than requested; it would show wider"
         );
     }
+    let measure_w = if list_scroll.width() > 0 {
+        list_scroll.width()
+    } else {
+        w
+    };
     let rows_natural = list_scroll
         .child()
-        .map(|c| c.measure(gtk4::Orientation::Vertical, w).1)
+        .map(|c| c.measure(gtk4::Orientation::Vertical, measure_w).1)
         .unwrap_or(0);
-    let list_room = (max_h - chrome).max(min_list);
-    let list_h = rows_natural.clamp(min_list, list_room);
-    (w, (chrome + list_h).min(max_h), list_h)
+    let (h, list_h) = fitted_heights(rows_natural, chrome, min_list, max_h);
+    (w, h, list_h)
 }
 
 pub(crate) fn apply_popup_height(
@@ -248,13 +252,16 @@ pub(crate) fn apply_popup_height(
 
 pub(crate) fn load_css() {
     static CSS_ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if CSS_ONCE.get().is_some() {
+        return;
+    }
+    let Some(display) = gtk4::gdk::Display::default() else {
+        tracing::warn!("no display; deferring applet CSS");
+        return;
+    };
     CSS_ONCE.get_or_init(|| {
         let provider = gtk4::CssProvider::new();
         provider.load_from_data(CSS);
-        let Some(display) = gtk4::gdk::Display::default() else {
-            tracing::warn!("no display; skipping applet CSS");
-            return;
-        };
         gtk4::style_context_add_provider_for_display(
             &display,
             &provider,
@@ -267,27 +274,33 @@ pub(crate) fn load_css() {
 pub fn run(
     initial: Model,
     ui_rx: async_channel::Receiver<UiEvent>,
-    toggle_rx: async_channel::Receiver<Option<(i32, i32)>>,
     quit_rx: async_channel::Receiver<()>,
     cmd_tx: async_channel::Sender<BackendCmd>,
     popup_visible: Arc<AtomicBool>,
     scan_frozen: Arc<AtomicBool>,
-    exit_on_close: bool,
 ) {
     gtk4::glib::log_set_default_handler(|_d, level, msg| {
-        if matches!(level, gtk4::glib::LogLevel::Error) {
+        let loud = matches!(
+            level,
+            gtk4::glib::LogLevel::Error
+                | gtk4::glib::LogLevel::Critical
+                | gtk4::glib::LogLevel::Warning
+        );
+        if loud {
             eprintln!("{msg}");
         }
     });
 
-    appearance::sync_color_scheme();
-
     let app = gtk4::Application::new(Some("dev.abhinash-pdl.rnetapplet"), Default::default());
 
+    let built_once = Rc::new(Cell::new(false));
+    let built_guard = built_once.clone();
     app.connect_activate(move |app| {
+        if built_guard.replace(true) {
+            return;
+        }
         load_css();
         let ui_rx = ui_rx.clone();
-        let toggle_rx = toggle_rx.clone();
         let quit_rx = quit_rx.clone();
         let cmd_tx = cmd_tx.clone();
         let popup_visible = popup_visible.clone();
@@ -296,7 +309,9 @@ pub fn run(
         let report_vis: Rc<dyn Fn(bool)> = {
             let tx = cmd_tx.clone();
             Rc::new(move |vis| {
-                let _ = tx.try_send(BackendCmd::PopupVisibility(vis));
+                if tx.try_send(BackendCmd::PopupVisibility(vis)).is_err() {
+                    tracing::warn!("popup visibility report dropped; backend channel full");
+                }
             })
         };
 
@@ -326,7 +341,8 @@ pub fn run(
         let hotspot_card: Rc<RefCell<Option<(gtk4::Revealer, gtk4::ListBoxRow)>>> =
             Rc::new(RefCell::new(None));
         let hotspot_ssid: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
-        let hotspot_psk: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
+        let hotspot_psk: Rc<RefCell<crate::state::Secret>> =
+            Rc::new(RefCell::new(crate::state::Secret::from("")));
         let speeds: Rc<RefCell<(Option<u64>, Option<u64>)>> = Rc::new(RefCell::new((None, None)));
         let speed_labels: Rc<RefCell<Option<(gtk4::Label, gtk4::Label)>>> =
             Rc::new(RefCell::new(None));
@@ -355,10 +371,12 @@ pub fn run(
             .ok()
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(180);
+        let idle_source: Rc<RefCell<Option<gtk4::glib::SourceId>>> = Rc::new(RefCell::new(None));
         let arm_idle = {
             let app = app.clone();
             let vis = visible.clone();
             let generation = hide_gen.clone();
+            let idle_source = idle_source.clone();
             Rc::new(move || {
                 if idle_secs == 0 {
                     return;
@@ -367,11 +385,15 @@ pub fn run(
                 let app = app.clone();
                 let vis = vis.clone();
                 let gen_now = generation.clone();
-                gtk4::glib::timeout_add_seconds_local_once(idle_secs, move || {
+                if let Some(old) = idle_source.borrow_mut().take() {
+                    old.remove();
+                }
+                let id = gtk4::glib::timeout_add_seconds_local_once(idle_secs, move || {
                     if !vis.get() && gen_now.get() == seen {
                         app.quit();
                     }
                 });
+                *idle_source.borrow_mut() = Some(id);
             })
         };
 
@@ -482,40 +504,51 @@ pub fn run(
         ]));
         air_icon.set_pixel_size(18);
         air_icon.set_valign(gtk4::Align::Center);
-        air_icon.set_tooltip_text(Some("Airplane mode"));
+        air_icon.set_tooltip_text(Some("All networking"));
         air_row.append(&air_icon);
         let air_switch = gtk4::Switch::new();
         air_switch.set_valign(gtk4::Align::Center);
         air_switch.set_active(model.borrow().airplane_mode());
-        air_switch.set_tooltip_text(Some("Airplane mode"));
+        air_switch.set_tooltip_text(Some("All networking"));
         air_row.append(&air_switch);
         toolbar.append(&air_row);
 
         let wifi_want: Rc<RefCell<Option<bool>>> = Rc::new(RefCell::new(None));
         let air_want: Rc<RefCell<Option<bool>>> = Rc::new(RefCell::new(None));
-        let arm_radio_timeout = |sw: &gtk4::Switch, want: &Rc<RefCell<Option<bool>>>| {
-            let sw_w = sw.downgrade();
-            let want2 = want.clone();
-            gtk4::glib::timeout_add_local_once(std::time::Duration::from_secs(12), move || {
-                if want2.borrow().is_some() {
-                    *want2.borrow_mut() = None;
-                    if let Some(sw) = sw_w.upgrade() {
-                        sw.set_sensitive(true);
+        let wifi_gen = Rc::new(Cell::new(0u64));
+        let air_gen = Rc::new(Cell::new(0u64));
+        let arm_radio_timeout =
+            |sw: &gtk4::Switch, want: &Rc<RefCell<Option<bool>>>, gen_cell: &Rc<Cell<u64>>| {
+                let generation = gen_cell.get() + 1;
+                gen_cell.set(generation);
+                let sw_w = sw.downgrade();
+                let want2 = want.clone();
+                let gen2 = gen_cell.clone();
+                gtk4::glib::timeout_add_local_once(std::time::Duration::from_secs(12), move || {
+                    if gen2.get() == generation && want2.borrow().is_some() {
+                        *want2.borrow_mut() = None;
+                        if let Some(sw) = sw_w.upgrade() {
+                            sw.set_sensitive(true);
+                        }
                     }
-                }
-            });
-        };
+                });
+            };
         {
             let tx = cmd_tx.clone();
             let guard = prog_guard.clone();
             let want = wifi_want.clone();
             let arm = arm_radio_timeout;
+            let radio_gen = wifi_gen.clone();
             wifi_switch.connect_state_set(move |sw, state| {
                 if !guard.get() && want.borrow().is_none() {
                     *want.borrow_mut() = Some(state);
                     sw.set_sensitive(false);
-                    arm(sw, &want);
-                    let _ = tx.try_send(BackendCmd::SetWifi(state));
+                    arm(sw, &want, &radio_gen);
+                    if tx.try_send(BackendCmd::SetWifi(state)).is_err() {
+                        tracing::warn!("SetWifi command dropped; backend channel full");
+                        *want.borrow_mut() = None;
+                        sw.set_sensitive(true);
+                    }
                 }
                 gtk4::glib::Propagation::Proceed
             });
@@ -525,12 +558,17 @@ pub fn run(
             let guard = prog_guard.clone();
             let want = air_want.clone();
             let arm = arm_radio_timeout;
+            let radio_gen = air_gen.clone();
             air_switch.connect_state_set(move |sw, state| {
                 if !guard.get() && want.borrow().is_none() {
                     *want.borrow_mut() = Some(state);
                     sw.set_sensitive(false);
-                    arm(sw, &want);
-                    let _ = tx.try_send(BackendCmd::SetAirplane(state));
+                    arm(sw, &want, &radio_gen);
+                    if tx.try_send(BackendCmd::SetAirplane(state)).is_err() {
+                        tracing::warn!("SetAirplane command dropped; backend channel full");
+                        *want.borrow_mut() = None;
+                        sw.set_sensitive(true);
+                    }
                 }
                 gtk4::glib::Propagation::Proceed
             });
@@ -611,8 +649,6 @@ pub fn run(
             i32,
         >::new()));
         let popup_scale = Rc::new(std::cell::Cell::new(output_scale_for_x(None)));
-        let applied_w = Rc::new(std::cell::Cell::new(0));
-        let applied_h = Rc::new(std::cell::Cell::new(0));
         let base_list_h = Rc::new(std::cell::Cell::new(0));
         let anim_until = Rc::new(std::cell::Cell::new(0i64));
 
@@ -621,8 +657,6 @@ pub fn run(
             let (w, max_h, min_list) = scale_limits(popup_scale.get());
             chrome.set(measure_chrome(&vbox, &scroll, w, min_list));
             let (w, h, list_h) = measure_popup(&vbox, &scroll, popup_scale.get(), chrome.get());
-            applied_w.set(w);
-            applied_h.set(h);
             apply_popup_height(&popup_revealer, &vbox, &scroll, w, h, list_h, max_h);
         }
 
@@ -631,16 +665,18 @@ pub fn run(
             let card = vbox.clone();
             let sc = scroll.clone();
             let scale = popup_scale.clone();
-            let applied = applied_h.clone();
             let chrome = chrome.clone();
             let apply: Rc<dyn Fn(i32)> = Rc::new(move |h| {
                 let (w, max_h, min_list) = scale_limits(scale.get());
                 let list_h = (h - chrome.get()).max(min_list);
                 apply_popup_height(&rev, &card, &sc, w, h, list_h, max_h);
-                applied.set(h);
             });
             SizeAnim::new(&vbox, apply)
         };
+        {
+            let (_, h, _) = measure_popup(&vbox, &scroll, popup_scale.get(), chrome.get());
+            size.sync(h);
+        }
 
         let grow: Rc<dyn Fn(i32)> = {
             let scale = popup_scale.clone();
@@ -650,7 +686,8 @@ pub fn run(
             Rc::new(move |reserved| {
                 let (_, max_h, min_list) = scale_limits(scale.get());
                 let ch = chrome.get();
-                let want = (base.get().max(min_list) + ch + reserved).clamp(min_list + ch, max_h);
+                let want = (base.get().max(min_list) + ch + reserved)
+                    .clamp((min_list + ch).min(max_h), max_h);
                 tracing::debug!(want, base = base.get(), reserved, "grow popup");
                 if want != size.to.get() {
                     size.run(want);
@@ -664,8 +701,8 @@ pub fn run(
             let size = size.clone();
             Rc::new(move |delta: i32| {
                 let (_, max_h, min_list) = scale_limits(scale.get());
-                let want =
-                    (size.to.get().saturating_add(delta)).clamp(min_list + chrome.get(), max_h);
+                let want = (size.to.get().saturating_add(delta))
+                    .clamp((min_list + chrome.get()).min(max_h), max_h);
                 if want != size.to.get() {
                     tracing::debug!(want, delta, "grow_by popup");
                     size.run(want);
@@ -706,8 +743,13 @@ pub fn run(
                 let busy2 = busy.clone();
                 let size2 = size.clone();
                 let attempt2 = attempt.clone();
+                let shown3 = shown.clone();
+                let revealers3 = revealers.clone();
                 Rc::new(move || {
                     queued2.set(false);
+                    if !shown3.get() {
+                        return;
+                    }
                     if !dirty2.get() {
                         return;
                     }
@@ -741,21 +783,28 @@ pub fn run(
                         None if hotspot_open2.get() => hotspot_extra2.get(),
                         None => 0,
                     };
-                    if effective_extra > 0 && measured < max_h {
+                    let fully_revealed = expanded_now
+                        .as_ref()
+                        .and_then(|s| revealers3.borrow().get(s).cloned())
+                        .is_some_and(|r| r.is_child_revealed());
+                    if (expanded_now.is_none() || fully_revealed)
+                        && effective_extra > 0
+                        && measured < max_h
+                    {
                         base3.set((list_h - effective_extra).max(min_list));
                     }
                     let want = match extra_now {
                         Some(extra) => (chrome.get() + base3.get() + extra)
-                            .clamp(min_list + chrome.get(), max_h),
+                            .clamp((min_list + chrome.get()).min(max_h), max_h),
                         None if hidden_open2.get() && hidden_extra2.get() > 0 => {
                             (chrome.get() + base3.get() + hidden_extra2.get())
-                                .clamp(min_list + chrome.get(), max_h)
+                                .clamp((min_list + chrome.get()).min(max_h), max_h)
                         }
                         None if hotspot_open2.get() && hotspot_extra2.get() > 0 => {
                             (chrome.get() + base3.get() + hotspot_extra2.get())
-                                .clamp(min_list + chrome.get(), max_h)
+                                .clamp((min_list + chrome.get()).min(max_h), max_h)
                         }
-                        None => measured.clamp(min_list + chrome.get(), max_h),
+                        None => measured.clamp((min_list + chrome.get()).min(max_h), max_h),
                     };
                     let diff = want - size2.to.get();
                     if diff.abs() < MIN_HEIGHT_JITTER {
@@ -768,10 +817,10 @@ pub fn run(
             };
             *attempt.borrow_mut() = Some(run_attempt);
             Rc::new(move || {
+                dirty.set(true);
                 if !shown.get() {
                     return;
                 }
-                dirty.set(true);
                 if queued.get() {
                     return;
                 }
@@ -804,6 +853,7 @@ pub fn run(
             query: query.clone(),
             expanded: expanded.clone(),
             errors: errors.clone(),
+            vpn_errors: Rc::new(RefCell::new(HashMap::new())),
             focus_ssid: focus_ssid.clone(),
             pw_drafts: pw_drafts.clone(),
             identity_drafts: Rc::new(RefCell::new(HashMap::new())),
@@ -825,14 +875,29 @@ pub fn run(
             hidden_closing: hidden_closing.clone(),
             hidden_card: hidden_card.clone(),
             hidden_error: hidden_error.clone(),
+            hidden_error_label: Rc::new(RefCell::new(None)),
+            hidden_pass_entry: Rc::new(RefCell::new(None)),
+            hidden_ssid_entry: Rc::new(RefCell::new(None)),
+            hidden_inflight: Rc::new(Cell::new(false)),
             hotspot_error: hotspot_error.clone(),
             hotspot_expanded: hotspot_expanded.clone(),
             hotspot_closing: hotspot_closing.clone(),
             hotspot_card: hotspot_card.clone(),
             hotspot_ssid: hotspot_ssid.clone(),
             hotspot_psk: hotspot_psk.clone(),
+            hotspot_ssid_dirty: Rc::new(Cell::new(false)),
+            hotspot_psk_dirty: Rc::new(Cell::new(false)),
+            hotspot_error_label: Rc::new(RefCell::new(None)),
             hotspot_btn: hotspot_btn.clone(),
             hotspot_pending: Rc::new(Cell::new(0)),
+            hotspot_pending_gen: Rc::new(Cell::new(0)),
+            shift_ticks: Rc::new(RefCell::new(std::collections::HashMap::new())),
+            refresh_intervals: Rc::new(RefCell::new(std::collections::HashMap::new())),
+            flip_gens: Rc::new(RefCell::new(std::collections::HashMap::new())),
+            cert_pick_pending: Rc::new(Cell::new(false)),
+            focus_map_pending: Rc::new(RefCell::new(std::collections::HashSet::new())),
+            empty_drops: Rc::new(Cell::new(0)),
+            blocked_timeout_pending: Rc::new(Cell::new(false)),
             speeds: speeds.clone(),
             speed_labels: speed_labels.clone(),
             revealers: revealers.clone(),
@@ -885,15 +950,9 @@ pub fn run(
             let size_c = size.clone();
             let hide_gen_c = hide_gen.clone();
             let h_c = h.clone();
-            let app_c = app.clone();
             let report = report_vis.clone();
             let arm = arm_idle.clone();
             window.connect_close_request(move |_| {
-                if exit_on_close {
-                    tracing::info!("popup child closing");
-                    app_c.quit();
-                    return gtk4::glib::Propagation::Stop;
-                }
                 if visible.get() {
                     flag.store(false, Ordering::Relaxed);
                     hide_popup(&window_c, &revealer_c, &size_c, &visible, &hide_gen_c);
@@ -914,15 +973,10 @@ pub fn run(
             let flag_b = popup_visible.clone();
             let hide_gen_b = hide_gen.clone();
             let h_b = h.clone();
-            let app_b = app.clone();
             let report = report_vis.clone();
             let arm = arm_idle.clone();
             let gesture = gtk4::GestureClick::new();
             gesture.connect_pressed(move |_, _, _, _| {
-                if exit_on_close {
-                    app_b.quit();
-                    return;
-                }
                 if visible_b.get() {
                     flag_b.store(false, Ordering::Relaxed);
                     hide_popup(&window_b, &revealer_b, &size_b, &visible_b, &hide_gen_b);
@@ -956,22 +1010,20 @@ pub fn run(
                 if hs.as_ref().is_some_and(|x| x.active) {
                     h.hotspot_error.borrow_mut().take();
                     hotspot::set_hotspot_pending(&h, 2);
-                    let _ = h.cmd_tx.try_send(BackendCmd::StopHotspot);
+                    hotspot::try_send_hotspot(&h, BackendCmd::StopHotspot);
                     refresh_list(&h);
                     return;
                 }
                 if let Some(cfg) = hs {
-                    let draft_psk = h.hotspot_psk.borrow().clone();
-                    let psk = if draft_psk.is_empty() {
+                    let psk = if h.hotspot_psk_dirty.get() {
+                        h.hotspot_psk.borrow().clone()
+                    } else {
                         cfg.psk.clone().unwrap_or_else(|| "".into())
-                    } else {
-                        draft_psk.into()
                     };
-                    let draft_ssid = h.hotspot_ssid.borrow().clone();
-                    let ssid = if draft_ssid.is_empty() {
-                        cfg.ssid.clone()
+                    let ssid = if h.hotspot_ssid_dirty.get() {
+                        h.hotspot_ssid.borrow().clone().into()
                     } else {
-                        draft_ssid.into()
+                        cfg.ssid.clone()
                     };
                     if !ssid.trim().is_empty()
                         && ssid.trim().len() <= 32
@@ -980,7 +1032,7 @@ pub fn run(
                     {
                         h.hotspot_error.borrow_mut().take();
                         hotspot::set_hotspot_pending(&h, 1);
-                        let _ = h.cmd_tx.try_send(BackendCmd::CreateHotspot { ssid, psk });
+                        hotspot::try_send_hotspot(&h, BackendCmd::CreateHotspot { ssid, psk });
                         refresh_list(&h);
                         return;
                     }
@@ -998,8 +1050,12 @@ pub fn run(
             let h = h.clone();
             let rescan_w = rescan.downgrade();
             rescan.connect_clicked(move |_| {
-                let _ = h.cmd_tx.try_send(BackendCmd::Refresh);
-                let _ = h.cmd_tx.try_send(BackendCmd::Rescan);
+                if h.cmd_tx.try_send(BackendCmd::Refresh).is_err() {
+                    tracing::warn!("refresh command dropped; backend channel full");
+                }
+                if h.cmd_tx.try_send(BackendCmd::Rescan).is_err() {
+                    tracing::warn!("rescan command dropped; backend channel full");
+                }
                 if let Some(btn) = rescan_w.upgrade() {
                     btn.set_sensitive(false);
                     gtk4::glib::timeout_add_local_once(
@@ -1016,8 +1072,16 @@ pub fn run(
                 let h2 = h.clone();
                 let window2 = window.clone();
                 let revealer2 = popup_revealer.clone();
+                let vbox_r = vbox.clone();
+                let scroll_r = scroll.clone();
+                let chrome_r = chrome.clone();
+                let scale_r = popup_scale.clone();
                 let refresh = Rc::new(move || {
                     theme::clear_caches();
+                    let (w, _, min_list) = scale_limits(scale_r.get());
+                    chrome_r.set(measure_chrome(&vbox_r, &scroll_r, w, min_list));
+                    revealer2.set_transition_duration(motion::reveal_ms());
+                    (h2.fit)();
                     request_rebuild(&h2);
                     window2.queue_resize();
                     window2.queue_draw();
@@ -1028,19 +1092,25 @@ pub fn run(
                 let r1 = refresh.clone();
                 settings.connect_gtk_icon_theme_name_notify(move |_| {
                     r1();
-                    let _ = t1.try_send(BackendCmd::RefreshTray);
+                    if t1.try_send(BackendCmd::RefreshTray).is_err() {
+                        tracing::warn!("tray refresh command dropped; backend channel full");
+                    }
                 });
                 let t2 = tx.clone();
                 let r2 = refresh.clone();
                 settings.connect_gtk_theme_name_notify(move |_| {
                     r2();
-                    let _ = t2.try_send(BackendCmd::RefreshTray);
+                    if t2.try_send(BackendCmd::RefreshTray).is_err() {
+                        tracing::warn!("tray refresh command dropped; backend channel full");
+                    }
                 });
                 let t3 = tx.clone();
                 let r3 = refresh.clone();
                 settings.connect_gtk_xft_dpi_notify(move |_| {
                     r3();
-                    let _ = t3.try_send(BackendCmd::RefreshTray);
+                    if t3.try_send(BackendCmd::RefreshTray).is_err() {
+                        tracing::warn!("tray refresh command dropped; backend channel full");
+                    }
                 });
             }
         }
@@ -1056,18 +1126,31 @@ pub fn run(
                 let cmd_tx = cmd_tx.clone();
                 let busy = busy.clone();
                 std::thread::spawn(move || {
-                    let cmd = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         tokio::runtime::Builder::new_current_thread()
                             .enable_all()
                             .build()
                             .expect("scanner runtime")
                             .block_on(crate::qr_scan::run_scanner_child())
                     }))
-                    .ok()
-                    .flatten();
+                    .map_err(|_| "QR scanner panicked".to_string());
                     gtk4::glib::MainContext::default().invoke(move || {
-                        if let Some(cmd) = cmd {
-                            let _ = cmd_tx.try_send(cmd);
+                        match outcome {
+                            Ok(Ok(Some(cmd))) => {
+                                if cmd_tx.try_send(cmd).is_err() {
+                                    tracing::warn!(
+                                        "connector command dropped; backend channel full"
+                                    );
+                                }
+                            }
+                            Ok(Ok(None)) => {}
+                            Ok(Err(e)) => {
+                                tracing::warn!("QR scanner failed: {e}");
+                                notify::send("QR scanner failed", &e);
+                            }
+                            Err(e) => {
+                                tracing::warn!("QR scanner failed: {e}");
+                            }
                         }
                         busy.store(false, Ordering::SeqCst);
                     });
@@ -1133,14 +1216,16 @@ pub fn run(
             let scroll_s = scroll.clone();
             let scale_s = popup_scale.clone();
             let chrome_s = chrome.clone();
-            let applied_s = applied_h.clone();
+            let size_s = size.clone();
             window.connect_scale_factor_notify(move |w| {
                 let scale = w.scale_factor();
                 scale_s.set(scale);
+                let (width, _, min_list) = scale_limits(scale);
+                chrome_s.set(measure_chrome(&vbox_s, &scroll_s, width, min_list));
                 let (width, h, list_h) = measure_popup(&vbox_s, &scroll_s, scale, chrome_s.get());
                 let (_, max_h, _) = scale_limits(scale);
-                applied_s.set(h);
                 apply_popup_height(&rev_s, &vbox_s, &scroll_s, width, h, list_h, max_h);
+                size_s.sync(h);
             });
         }
         {
@@ -1151,7 +1236,6 @@ pub fn run(
             let flag_e = popup_visible.clone();
             let hide_gen_e = hide_gen.clone();
             let h_e = h.clone();
-            let app_e = app.clone();
             let report = report_vis.clone();
             let arm = arm_idle.clone();
             let search_e = search.clone();
@@ -1159,6 +1243,9 @@ pub fn run(
             keys.connect_key_pressed(move |_, key, _, state| {
                 let ctrl = state.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
                 if key == Key::Escape {
+                    if !visible_e.get() {
+                        return gtk4::glib::Propagation::Proceed;
+                    }
                     if h_e.search_is_focused() && !search_e.text().is_empty() {
                         search_e.set_text("");
                         return gtk4::glib::Propagation::Stop;
@@ -1167,8 +1254,12 @@ pub fn run(
                         row::set_expanded(&h_e, None);
                         return gtk4::glib::Propagation::Stop;
                     }
-                    if exit_on_close {
-                        app_e.quit();
+                    if h_e.hotspot_expanded.get() {
+                        hotspot::collapse_hotspot(&h_e);
+                        return gtk4::glib::Propagation::Stop;
+                    }
+                    if h_e.hidden_expanded.get() {
+                        hidden::collapse_hidden(&h_e);
                         return gtk4::glib::Propagation::Stop;
                     }
                     flag_e.store(false, Ordering::Relaxed);
@@ -1211,6 +1302,23 @@ pub fn run(
             let prog_guard = prog_guard.clone();
             let wifi_want = wifi_want.clone();
             let air_want = air_want.clone();
+            let window_t = window.clone();
+            let popup_revealer_t = popup_revealer.clone();
+            let size_t = size.clone();
+            let hide_gen_t = hide_gen.clone();
+            let visible_t = visible.clone();
+            let flag_t = popup_visible.clone();
+            let search_t = search.clone();
+            let vbox_t = vbox.clone();
+            let scroll_t = scroll.clone();
+            let chrome_t = chrome.clone();
+            let popup_scale_t = popup_scale.clone();
+            let expanded_t = expanded.clone();
+            let extra_heights_t = extra_heights.clone();
+            let base_list_h_t = base_list_h.clone();
+            let pending_height_t = pending_height.clone();
+            let report_t = report_vis.clone();
+            let arm_t = arm_idle.clone();
             gtk4::glib::MainContext::default().spawn_local(async move {
                 while let Ok(ev) = ui_rx.recv().await {
                     match ev {
@@ -1311,6 +1419,12 @@ pub fn run(
                             }
 
                             let was_active = UiHandles::hotspot_active(&h.model.borrow());
+                            if h.hotspot_pending.get() == 1 && hs_active {
+                                hotspot::set_hotspot_pending(&h, 0);
+                            }
+                            if h.hotspot_pending.get() == 2 && !hs_active {
+                                hotspot::set_hotspot_pending(&h, 0);
+                            }
                             if hs_active {
                                 h.hotspot_btn.add_css_class("active");
                             } else {
@@ -1321,7 +1435,7 @@ pub fn run(
                                 h.hotspot_expanded.set(true);
                                 h.hotspot_btn.add_css_class("active");
                                 if h.hotspot_pending.get() == 1 {
-                                    h.hotspot_pending.set(0);
+                                    hotspot::set_hotspot_pending(&h, 0);
                                 }
                                 h.hotspot_btn.set_sensitive(true);
                                 if let Some(hs) = m.hotspot.as_ref() {
@@ -1332,7 +1446,7 @@ pub fn run(
                                 h.hotspot_error.borrow_mut().take();
                                 h.hotspot_btn.remove_css_class("active");
                                 if h.hotspot_pending.get() == 2 {
-                                    h.hotspot_pending.set(0);
+                                    hotspot::set_hotspot_pending(&h, 0);
                                 }
                                 h.hotspot_btn.set_sensitive(true);
                                 if let Some(hs) = h.model.borrow().hotspot.as_ref() {
@@ -1341,13 +1455,15 @@ pub fn run(
                             }
 
                             if let Some(hs) = m.hotspot.as_ref() {
-                                if h.hotspot_ssid.borrow().is_empty() {
+                                if !h.hotspot_ssid_dirty.get() && h.hotspot_ssid.borrow().is_empty()
+                                {
                                     *h.hotspot_ssid.borrow_mut() = hs.ssid.to_string();
                                 }
-                                if h.hotspot_psk.borrow().is_empty()
+                                if !h.hotspot_psk_dirty.get()
+                                    && h.hotspot_psk.borrow().is_empty()
                                     && let Some(psk) = hs.psk.clone()
                                 {
-                                    *h.hotspot_psk.borrow_mut() = psk.to_string();
+                                    *h.hotspot_psk.borrow_mut() = psk;
                                 }
                             }
                             apply_model(&h, m);
@@ -1383,6 +1499,7 @@ pub fn run(
                                 h.pending_secret_paths
                                     .borrow_mut()
                                     .insert(ssid.clone(), path);
+                                request_rebuild(&h);
                                 row::set_expanded(&h, Some(&ssid));
                             }
                         }
@@ -1422,6 +1539,7 @@ pub fn run(
                                 h.pending_secret_paths
                                     .borrow_mut()
                                     .insert(ssid.clone(), path);
+                                request_rebuild(&h);
                                 row::set_expanded(&h, Some(&ssid));
                             }
                         }
@@ -1429,6 +1547,10 @@ pub fn run(
                             h.connecting.borrow_mut().remove(&ssid);
                             h.pw_attempt.borrow_mut().remove(&ssid);
                             h.unsaved_attempt.borrow_mut().remove(&ssid);
+                            h.pw_drafts.borrow_mut().remove(&ssid);
+                            if let Some(id) = h.refresh_intervals.borrow_mut().remove(&ssid) {
+                                id.remove();
+                            }
                             row::set_row_connecting(&h, &ssid, false);
                             if h.ssid_labels.borrow().contains_key(&ssid) {
                                 if !h.errors.borrow().contains_key(&ssid) {
@@ -1437,26 +1559,36 @@ pub fn run(
                                 row::set_expanded(&h, Some(&ssid));
                             } else {
                                 tracing::info!(ssid = %ssid.as_str(), "connect failed: {message}");
+                                hidden::expand_hidden(&h);
                                 *h.hidden_error.borrow_mut() =
                                     Some(format!("Failed to connect to \u{201c}{ssid}\u{201d}"));
-                                request_rebuild(&h);
+                                hidden::flash_hidden_error(&h);
                             }
                         }
                         UiEvent::BackendError(message) => {
                             let was_pending = h.hotspot_pending.get() != 0;
-                            h.hotspot_pending.set(0);
-                            h.hotspot_btn.set_sensitive(true);
+                            hotspot::set_hotspot_pending(&h, 0);
                             *h.hotspot_error.borrow_mut() = Some(message.clone());
                             if was_pending {
                                 notify::send("Hotspot failed", &message);
                             }
                             request_rebuild(&h);
                         }
+                        UiEvent::HotspotSettled => {
+                            hotspot::set_hotspot_pending(&h, 0);
+                        }
                         UiEvent::ExpandRow(ssid) => {
                             row::set_expanded(&h, Some(&ssid));
                         }
+                        UiEvent::OpenHidden { ssid } => {
+                            hidden::expand_hidden(&h);
+                            if let Some(entry) = h.hidden_ssid_entry.borrow().clone() {
+                                entry.set_text(ssid.as_str());
+                                entry.set_position(-1);
+                            }
+                        }
                         UiEvent::VpnError { id, message } => {
-                            h.errors.borrow_mut().insert(id.clone().into(), message);
+                            h.vpn_errors.borrow_mut().insert(id.clone(), message);
                             request_rebuild(&h);
                         }
                         UiEvent::ClearConnecting(ssid) => {
@@ -1474,94 +1606,91 @@ pub fn run(
                                     .set_text(&format!("↑ {}", crate::state::format_rate(up_bps)));
                             }
                         }
-                        UiEvent::Toggle { .. } => {}
-                    }
-                }
-            });
-        }
+                        UiEvent::Toggle { x, y } => {
+                            let pos = x.zip(y);
+                            let t_toggle = std::time::Instant::now();
+                            if visible_t.get() {
+                                flag_t.store(false, Ordering::Relaxed);
+                                hide_popup(
+                                    &window_t,
+                                    &popup_revealer_t,
+                                    &size_t,
+                                    &visible_t,
+                                    &hide_gen_t,
+                                );
+                                (h.grow_by)(i32::MIN);
+                                list::schedule_teardown(&h);
+                                report_t(false);
+                                arm_t();
+                            } else {
+                                *h.expanded.borrow_mut() = None;
+                                h.kb_focus_idx.set(-1);
+                                h.focus_ssid.borrow_mut().take();
+                                h.errors.borrow_mut().clear();
+                                h.vpn_errors.borrow_mut().clear();
+                                h.hidden_expanded.set(false);
+                                h.hidden_closing.set(false);
+                                h.hidden_error.borrow_mut().take();
+                                if h.hotspot_pending.get() == 0 {
+                                    h.hotspot_error.borrow_mut().take();
+                                }
+                                h.hotspot_expanded.set(false);
+                                *h.speeds.borrow_mut() = (None, None);
+                                *h.query.borrow_mut() = String::new();
+                                search_t.set_text("");
 
-        {
-            let window = window.clone();
-            let visible = visible.clone();
-            let flag = popup_visible.clone();
-            let hide_gen = hide_gen.clone();
-            let h_open = h.clone();
-            let search_open = search.clone();
-            let tx_open = cmd_tx.clone();
-            let vbox_open = vbox.clone();
-            let report = report_vis.clone();
-            let arm = arm_idle.clone();
-            gtk4::glib::MainContext::default().spawn_local(async move {
-                while let Ok(pos) = toggle_rx.recv().await {
-                    let t_toggle = std::time::Instant::now();
-                    if visible.get() {
-                        flag.store(false, Ordering::Relaxed);
-                        hide_popup(&window, &popup_revealer, &size, &visible, &hide_gen);
-                        (h_open.grow_by)(i32::MIN);
-                        list::schedule_teardown(&h_open);
-                        report(false);
-                        arm();
-                        continue;
-                    }
-                    *h_open.expanded.borrow_mut() = None;
-                    h_open.kb_focus_idx.set(-1);
-                    h_open.focus_ssid.borrow_mut().take();
-                    h_open.errors.borrow_mut().clear();
-                    h_open.hidden_expanded.set(false);
-                    h_open.hidden_closing.set(false);
-                    h_open.hidden_error.borrow_mut().take();
-                    h_open.hotspot_error.borrow_mut().take();
-                    h_open.hotspot_expanded.set(false);
-                    *h_open.speeds.borrow_mut() = (None, None);
-                    *h_open.query.borrow_mut() = String::new();
-                    search_open.set_text("");
+                                visible_t.set(true);
+                                flag_t.store(true, Ordering::Relaxed);
+                                {
+                                    let tx = h.cmd_tx.clone();
+                                    gtk4::glib::idle_add_local_once(move || {
+                                        if tx.try_send(crate::state::BackendCmd::Rescan).is_err() {
+                                            tracing::warn!(
+                                                "open-rescan command dropped; backend channel full"
+                                            );
+                                        }
+                                    });
+                                }
+                                let entry = if pos.is_some() { "tray" } else { "ipc" };
+                                let scale = output_scale_for_x(pos.map(|(x, _)| x));
+                                tracing::debug!(entry, scale, "opening popup");
+                                popup_scale_t.set(scale);
+                                refresh_list(&h);
+                                let (w, final_h, list_h) =
+                                    measure_popup(&vbox_t, &scroll_t, scale, chrome_t.get());
+                                base_list_h_t.set(list_h);
+                                pending_height_t.set(final_h);
+                                if let Some((x, y)) = pos {
+                                    place_near(&popup_revealer_t, x, y, w, final_h);
+                                } else {
+                                    place_default(&popup_revealer_t, w, final_h);
+                                }
+                                *expanded_t.borrow_mut() = None;
+                                extra_heights_t.borrow_mut().clear();
+                                h.anim_until.set(0);
+                                (h.fit)();
 
-                    visible.set(true);
-                    flag.store(true, Ordering::Relaxed);
-                    {
-                        let tx = h_open.cmd_tx.clone();
-                        gtk4::glib::idle_add_local_once(move || {
-                            let _ = tx.try_send(crate::state::BackendCmd::Rescan);
-                        });
-                    }
-                    let entry = if pos.is_some() { "tray" } else { "ipc" };
-                    let scale = output_scale_for_x(pos.map(|(x, _)| x));
-                    tracing::debug!(entry, scale, "opening popup");
-                    popup_scale.set(scale);
-                    refresh_list(&h_open);
-                    let (w, final_h, list_h) =
-                        measure_popup(&vbox_open, &scroll, scale, chrome.get());
-                    applied_w.set(w);
-                    applied_h.set(final_h);
-                    base_list_h.set(list_h);
-                    pending_height.set(final_h);
-                    if let Some((x, y)) = pos {
-                        place_near(&popup_revealer, x, y, w, final_h);
-                    } else {
-                        place_default(&popup_revealer, w, final_h);
-                    }
-                    *expanded.borrow_mut() = None;
-                    extra_heights.borrow_mut().clear();
-                    h_open.anim_until.set(0);
-                    (h_open.fit)();
-
-                    hide_gen.set(hide_gen.get() + 1);
-                    popup_revealer.set_reveal_child(false);
-                    window.set_visible(true);
-                    window.present();
-                    if motion::trace_enabled() {
-                        tracing::info!(us = t_toggle.elapsed().as_micros(), "trace popup present");
-                    }
-                    report(true);
-                    if popup_revealer.is_mapped() {
-                        let target = pending_height.take();
-                        if target > 0 {
-                            size.run(target);
+                                hide_gen_t.set(hide_gen_t.get() + 1);
+                                popup_revealer_t.set_reveal_child(false);
+                                window_t.set_visible(true);
+                                window_t.present();
+                                if motion::trace_enabled() {
+                                    tracing::info!(
+                                        us = t_toggle.elapsed().as_micros(),
+                                        "trace popup present"
+                                    );
+                                }
+                                report_t(true);
+                                if popup_revealer_t.is_mapped() {
+                                    let target = pending_height_t.take();
+                                    if target > 0 {
+                                        size_t.run(target);
+                                    }
+                                    popup_revealer_t.set_reveal_child(true);
+                                }
+                            }
                         }
-                        popup_revealer.set_reveal_child(true);
                     }
-
-                    let _ = tx_open.try_send(BackendCmd::Rescan);
                 }
             });
         }
@@ -1578,4 +1707,28 @@ pub fn run(
     });
 
     app.run_with_args::<&str>(&[]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fitted_heights, scale_limits};
+
+    #[test]
+    fn fitted_heights_never_exceeds_max() {
+        for chrome in [0, 50, 434, 435, 530, 1000] {
+            let (h, list_h) = fitted_heights(400, chrome, 96, 530);
+            assert!(h <= 530, "chrome={chrome} h={h}");
+            assert!(h == 530 || chrome + list_h == h);
+        }
+        assert_eq!(fitted_heights(400, 100, 96, 530), (500, 400));
+        assert_eq!(fitted_heights(10, 100, 96, 530), (196, 96));
+    }
+
+    #[test]
+    fn scale_limits_floor_at_one() {
+        let (w, h, m) = scale_limits(0);
+        assert_eq!((w, h, m), (425, 530, 96));
+        let (w2, h2, _) = scale_limits(2);
+        assert_eq!((w2, h2), (213, 265));
+    }
 }

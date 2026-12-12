@@ -14,30 +14,39 @@ pub(crate) fn run_popup_child(pos: Option<(i32, i32)>, prewarm: bool) -> anyhow:
             }
         }
     });
+
+    let (ev_tx, ev_rx) = async_channel::bounded::<UiEvent>(64);
+    let (quit_tx, quit_rx) = async_channel::bounded::<()>(2);
+
     let mut first = String::new();
     {
         use std::io::BufRead as _;
         let _ = std::io::stdin().lock().read_line(&mut first);
     }
-    let initial = serde_json::from_str::<UiEvent>(&first)
-        .ok()
-        .and_then(|ev| match ev {
-            UiEvent::Model(m) => Some(m),
-            _ => None,
-        })
-        .map(|m| m.as_ref().clone())
-        .unwrap_or_else(Model::empty);
+    let initial = match serde_json::from_str::<UiEvent>(&first) {
+        Ok(UiEvent::Model(m)) => m.as_ref().clone(),
+        Ok(other) => {
+            let _ = ev_tx.try_send(other);
+            Model::empty()
+        }
+        Err(e) => {
+            if !first.trim().is_empty() {
+                tracing::warn!("dropping malformed first line from parent: {e}");
+            }
+            Model::empty()
+        }
+    };
 
-    let (toggle_tx, toggle_rx) = async_channel::bounded::<Option<(i32, i32)>>(4);
     if !prewarm {
-        let _ = toggle_tx.try_send(pos);
+        let (x, y) = pos.map(|(x, y)| (Some(x), Some(y))).unwrap_or((None, None));
+        let _ = ev_tx.try_send(UiEvent::Toggle { x, y });
     }
-    let toggle_tx_stdin = toggle_tx.clone();
 
-    let (ev_tx, ev_rx) = async_channel::bounded::<UiEvent>(64);
+    let quit_tx_reader = quit_tx.clone();
     std::thread::spawn(move || {
         use std::io::BufRead as _;
-        let mut dropped = 0u64;
+        let mut dropped_models = 0u64;
+        let mut dropped_parse = 0u64;
         loop {
             let mut line = String::new();
             let n = std::io::stdin().lock().read_line(&mut line);
@@ -47,25 +56,33 @@ pub(crate) fn run_popup_child(pos: Option<(i32, i32)>, prewarm: bool) -> anyhow:
             if line.is_empty() {
                 break;
             }
-            let Ok(ev) = serde_json::from_str::<UiEvent>(&line) else {
-                continue;
+            let ev = match serde_json::from_str::<UiEvent>(&line) {
+                Ok(ev) => ev,
+                Err(_) => {
+                    dropped_parse += 1;
+                    tracing::debug!(dropped_parse, "child stdin: skipping malformed line");
+                    continue;
+                }
             };
-            if let UiEvent::Toggle { x, y } = ev {
-                if toggle_tx_stdin.try_send(x.zip(y)).is_err() {
-                    tracing::debug!("popup toggle queue full; dropping toggle");
+            if matches!(ev, UiEvent::Model(_)) {
+                match ev_tx.try_send(ev) {
+                    Ok(()) => {}
+                    Err(async_channel::TrySendError::Full(_)) => {
+                        dropped_models += 1;
+                        tracing::debug!(
+                            dropped_models,
+                            "child model queue full; dropping stale model"
+                        );
+                    }
+                    Err(async_channel::TrySendError::Closed(_)) => break,
                 }
-                continue;
-            }
-            match ev_tx.try_send(ev) {
-                Ok(()) => {}
-                Err(async_channel::TrySendError::Full(_)) => {
-                    dropped += 1;
-                    tracing::debug!(dropped, "child model queue full; dropping stale model");
-                }
-                Err(async_channel::TrySendError::Closed(_)) => break,
+            } else if ev_tx.send_blocking(ev).is_err() {
+                break;
             }
         }
+        let _ = quit_tx_reader.try_send(());
     });
+
     let (cmd_tx, cmd_rx) = async_channel::bounded::<BackendCmd>(64);
     std::thread::spawn(move || {
         use std::io::Write as _;
@@ -82,11 +99,9 @@ pub(crate) fn run_popup_child(pos: Option<(i32, i32)>, prewarm: bool) -> anyhow:
             let _ = guard.flush();
         }
     });
-    let (_quit_keep, quit_rx) = async_channel::bounded::<()>(2);
+
     let visible = Arc::new(AtomicBool::new(false));
     let frozen = Arc::new(AtomicBool::new(false));
-    run(
-        initial, ev_rx, toggle_rx, quit_rx, cmd_tx, visible, frozen, false,
-    );
+    run(initial, ev_rx, quit_rx, cmd_tx, visible, frozen);
     Ok(())
 }
