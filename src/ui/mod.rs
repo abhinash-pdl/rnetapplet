@@ -405,7 +405,7 @@ pub fn run(
         for edge in [Edge::Top, Edge::Right, Edge::Bottom, Edge::Left] {
             window.set_anchor(edge, true);
         }
-        window.set_exclusive_zone(0);
+        window.set_exclusive_zone(-1);
         window.set_keyboard_mode(KeyboardMode::OnDemand);
 
         {
