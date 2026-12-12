@@ -146,9 +146,10 @@ struct PanelHint {
     edge: PanelEdge,
     margin: i32,
     output: Option<String>,
+    thickness: i32,
 }
 
-fn cosmic_panel_dir() -> Option<std::path::PathBuf> {
+fn config_base() -> Option<std::path::PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)
@@ -157,7 +158,63 @@ fn cosmic_panel_dir() -> Option<std::path::PathBuf> {
                 .filter(|v| !v.is_empty())
                 .map(|home| std::path::PathBuf::from(home).join(".config"))
         })?;
-    Some(base.join("cosmic/com.system76.CosmicPanel.Panel/v1"))
+    Some(base)
+}
+
+fn edge_from_str(text: &str) -> Option<PanelEdge> {
+    match text.trim().trim_matches('"').to_ascii_lowercase().as_str() {
+        "top" => Some(PanelEdge::Top),
+        "bottom" => Some(PanelEdge::Bottom),
+        "left" => Some(PanelEdge::Left),
+        "right" => Some(PanelEdge::Right),
+        _ => None,
+    }
+}
+
+fn cosmic_panel_dir() -> Option<std::path::PathBuf> {
+    Some(config_base()?.join("cosmic/com.system76.CosmicPanel.Panel/v1"))
+}
+
+fn user_panel_hint_from_text(text: &str) -> Option<PanelHint> {
+    let mut hint = PanelHint {
+        edge: PanelEdge::Top,
+        margin: 8,
+        output: None,
+        thickness: 0,
+    };
+    let mut have_edge = false;
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim().trim_matches('"');
+        match key.trim().to_ascii_lowercase().as_str() {
+            "edge" => {
+                hint.edge = edge_from_str(value)?;
+                have_edge = true;
+            }
+            "margin" => {
+                if let Ok(m) = value.parse::<i32>() {
+                    hint.margin = m.clamp(0, 64);
+                }
+            }
+            "thickness" | "height" => {
+                if let Ok(t) = value.parse::<i32>() {
+                    hint.thickness = t.clamp(0, 160);
+                }
+            }
+            "output" if !value.is_empty() && value != "All" => {
+                hint.output = Some(value.to_string());
+            }
+            _ => {}
+        }
+    }
+    have_edge.then_some(hint)
+}
+
+fn user_panel_hint() -> Option<PanelHint> {
+    let path = config_base()?.join("rnetapplet/panel");
+    user_panel_hint_from_text(&std::fs::read_to_string(path).ok()?)
 }
 
 fn unquote(text: &str) -> &str {
@@ -185,6 +242,163 @@ fn panel_hint() -> Option<PanelHint> {
         edge,
         margin: margin.saturating_add(4).max(6),
         output,
+        thickness: 0,
+    })
+}
+
+fn json_edge(value: &serde_json::Value) -> Option<PanelEdge> {
+    value.as_str().and_then(edge_from_str)
+}
+
+fn bar_thickness(obj: &serde_json::Value) -> i32 {
+    for key in ["height", "thickness", "barHeight", "bar_height"] {
+        if let Some(t) = obj.get(key).and_then(serde_json::Value::as_i64)
+            && (16..=128).contains(&t)
+        {
+            return t as i32;
+        }
+    }
+    0
+}
+
+fn edge_from_bar_obj(obj: &serde_json::Value) -> Option<(PanelEdge, i32)> {
+    obj.as_object()?;
+    let thickness = bar_thickness(obj);
+    if let Some(edge) = obj.get("position").and_then(json_edge) {
+        return Some((edge, thickness));
+    }
+    if let Some(edge) = obj.get("edge").and_then(json_edge) {
+        return Some((edge, thickness));
+    }
+    let vertical = obj.get("vertical").and_then(serde_json::Value::as_bool);
+    let bottom = obj.get("bottom").and_then(serde_json::Value::as_bool);
+    let edge = match (vertical, bottom) {
+        (Some(true), Some(true)) => PanelEdge::Right,
+        (Some(true), _) => PanelEdge::Left,
+        (Some(false), Some(true)) => PanelEdge::Bottom,
+        (Some(false), _) => PanelEdge::Top,
+        (None, Some(true)) => PanelEdge::Bottom,
+        (None, Some(false)) => PanelEdge::Top,
+        (None, None) => return None,
+    };
+    Some((edge, thickness))
+}
+
+fn shell_hint_from_json(value: &serde_json::Value) -> Option<PanelHint> {
+    let obj = value.as_object()?;
+    let hint = |edge: PanelEdge, thickness: i32| PanelHint {
+        edge,
+        margin: 8,
+        output: None,
+        thickness,
+    };
+    if let Some(bar) = obj.get("bar")
+        && let Some((edge, thickness)) = edge_from_bar_obj(bar)
+    {
+        return Some(hint(edge, thickness));
+    }
+    let family = obj
+        .get("panelFamily")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_ascii_lowercase);
+    let sections: &[&str] = match family.as_deref() {
+        Some("waffle" | "waffles") => &["waffles", "waffle"],
+        Some("iris") => &["iris"],
+        Some("nihil") => &["nihil"],
+        _ => &["material"],
+    };
+    for name in sections {
+        if let Some(bar) = obj.get(*name).and_then(|s| s.get("bar"))
+            && let Some((edge, thickness)) = edge_from_bar_obj(bar)
+        {
+            return Some(hint(edge, thickness));
+        }
+    }
+    for section in obj.values() {
+        let Some(bar) = section.get("bar") else {
+            continue;
+        };
+        if let Some(edge) = bar.get("position").and_then(json_edge) {
+            return Some(hint(edge, bar_thickness(bar)));
+        }
+        if let Some(edge) = bar.get("edge").and_then(json_edge) {
+            return Some(hint(edge, bar_thickness(bar)));
+        }
+    }
+    if let Some(edge) = obj.get("barPosition").and_then(json_edge) {
+        return Some(hint(edge, 0));
+    }
+    None
+}
+
+fn collect_files(base: &std::path::Path, ext: &str) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    let mut stack = vec![(base.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default();
+                if depth < 3 && name != "node_modules" && !name.starts_with('.') {
+                    stack.push((path, depth + 1));
+                }
+            } else if path.extension().is_some_and(|e| e == ext) {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+fn shell_panel_hint_from_file(path: &std::path::Path) -> Option<PanelHint> {
+    if std::fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX) > 2_000_000 {
+        return None;
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    shell_hint_from_json(&value)
+}
+
+fn shell_panel_hint() -> Option<PanelHint> {
+    let base = config_base()?;
+    let direct = [
+        base.join("inir/config.json"),
+        base.join("illogical-impulse/config.json"),
+        base.join("noctalia/settings.json"),
+        base.join("DankMaterialShell/settings.json"),
+    ];
+    for path in &direct {
+        if let Some(hint) = shell_panel_hint_from_file(path) {
+            return Some(hint);
+        }
+    }
+    for path in collect_files(&base.join("quickshell"), "json") {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if !matches!(
+            name,
+            "config.json" | "settings.json" | "state.json" | "shell.json"
+        ) {
+            continue;
+        }
+        if let Some(hint) = shell_panel_hint_from_file(&path) {
+            return Some(hint);
+        }
+    }
+    quickshell_hint_edge().map(|edge| PanelHint {
+        edge,
+        margin: 8,
+        output: None,
+        thickness: 0,
     })
 }
 
@@ -193,48 +407,68 @@ fn edge_from_qml_text(text: &str) -> Option<PanelEdge> {
         text.contains(&format!("{edge}: true")) || text.contains(&format!("{edge}:true"))
     };
     let (top, bottom, left, right) = (has("top"), has("bottom"), has("left"), has("right"));
-    match (top, bottom, left, right) {
+    let anchored = match (top, bottom, left, right) {
         (true, false, _, _) => Some(PanelEdge::Top),
         (false, true, _, _) => Some(PanelEdge::Bottom),
         (_, _, true, false) => Some(PanelEdge::Left),
         (_, _, false, true) => Some(PanelEdge::Right),
         _ => None,
+    };
+    if anchored.is_some() {
+        return anchored;
     }
+    let named: [(PanelEdge, &str, &str); 4] = [
+        (PanelEdge::Top, "top", "Top"),
+        (PanelEdge::Bottom, "bottom", "Bottom"),
+        (PanelEdge::Left, "left", "Left"),
+        (PanelEdge::Right, "right", "Right"),
+    ];
+    let mut found: Option<PanelEdge> = None;
+    for (edge, lower, upper) in named {
+        let hits = [
+            format!("position: \"{lower}\""),
+            format!("position:\"{lower}\""),
+            format!("position = \"{lower}\""),
+            format!("barPosition: \"{lower}\""),
+            format!("barPosition:\"{lower}\""),
+            format!("ScreenEdge.{upper}"),
+            format!("Edges.{upper}"),
+        ]
+        .iter()
+        .any(|pattern| text.contains(pattern.as_str()));
+        if !hits {
+            continue;
+        }
+        if found.is_some_and(|previous| previous != edge) {
+            return None;
+        }
+        found = Some(edge);
+    }
+    found
 }
 
 fn quickshell_hint_edge() -> Option<PanelEdge> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|home| std::path::PathBuf::from(home).join(".config"))
-        })?
-        .join("quickshell");
-    let mut files = Vec::new();
-    let mut stack = vec![(base, 0usize)];
-    while let Some((dir, depth)) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                if depth < 3 {
-                    stack.push((path, depth + 1));
-                }
-            } else if path.extension().is_some_and(|e| e == "qml") {
-                files.push(path);
-            }
-        }
-    }
-    files.sort();
-    files.iter().find_map(|f| {
+    let base = config_base()?.join("quickshell");
+    collect_files(&base, "qml").iter().find_map(|f| {
         std::fs::read_to_string(f)
             .ok()
             .and_then(|text| edge_from_qml_text(&text))
     })
+}
+
+fn is_panel_local(pos: Option<(i32, i32)>, hint: Option<PanelEdge>) -> bool {
+    let Some((x, y)) = pos else {
+        return false;
+    };
+    if x.abs() <= 160 && y.abs() <= 160 {
+        return true;
+    }
+    if (0..=64).contains(&y) && x > 160 {
+        return true;
+    }
+    (0..=64).contains(&x)
+        && y > 160
+        && matches!(hint, Some(PanelEdge::Left) | Some(PanelEdge::Right))
 }
 
 fn pick_monitor_index(
@@ -392,7 +626,9 @@ fn clamp_centered(center: i32, size: i32, area_start: i32, area_len: i32) -> i32
 }
 
 fn place(revealer: &gtk4::Revealer, pos: Option<(i32, i32)>, card_w: i32, card_h: i32) {
-    let hint = panel_hint();
+    let hint = user_panel_hint()
+        .or_else(panel_hint)
+        .or_else(shell_panel_hint);
     let Some(info) = monitor_for(hint.as_ref(), pos) else {
         tracing::warn!("no monitor found; skipping popup placement");
         revealer.set_margin_start(0);
@@ -404,9 +640,26 @@ fn place(revealer: &gtk4::Revealer, pos: Option<(i32, i32)>, card_w: i32, card_h
         return;
     };
     let (mon_x, mon_y, mon_w, mon_h) = info.geo;
-    let local_probe = looks_panel_local(pos);
+    let local = looks_panel_local(pos);
+    let local_like = is_panel_local(pos, hint.as_ref().map(|h| h.edge));
+    let effective_pos = if pos == Some((0, 0)) { None } else { pos };
+    let edge = decide_edge(
+        local_like,
+        effective_pos,
+        info.geo,
+        info.area,
+        hint.as_ref().map(|h| h.edge),
+    );
+    let margin = hint.as_ref().map(|h| h.margin).unwrap_or(6);
+    let thickness = hint.as_ref().map(|h| h.thickness).unwrap_or(0);
+    let min_gap = if thickness > 0 {
+        thickness + margin.max(6)
+    } else {
+        48
+    };
+    let floor_gap = if thickness > 0 { min_gap } else { 0 };
     let (mut inset_l, mut inset_r, mut inset_t, mut inset_b) = (0, 0, 0, 0);
-    if !local_probe && let Some((x, y)) = pos {
+    if !local_like && let Some((x, y)) = pos {
         let rel_x = x - mon_x;
         let rel_y = y - mon_y;
         if rel_x <= 128 {
@@ -435,12 +688,6 @@ fn place(revealer: &gtk4::Revealer, pos: Option<(i32, i32)>, card_w: i32, card_h
         (super::POPUP_W as f64 / scale as f64).ceil() as i32
     };
     let w = if area_w > 0 { w.min(area_w) } else { w };
-    let local = looks_panel_local(pos);
-    let local_like = local || pos.is_some_and(|(x, y)| (0..=64).contains(&y) && x > 160);
-    let effective_pos = if pos == Some((0, 0)) { None } else { pos };
-    let edge_hint = hint.as_ref().map(|h| h.edge).or_else(quickshell_hint_edge);
-    let edge = decide_edge(local_like, effective_pos, info.geo, info.area, edge_hint);
-    let margin = hint.as_ref().map(|h| h.margin).unwrap_or(6);
 
     revealer.set_margin_start(0);
     revealer.set_margin_end(0);
@@ -451,7 +698,9 @@ fn place(revealer: &gtk4::Revealer, pos: Option<(i32, i32)>, card_w: i32, card_h
         PanelEdge::Top | PanelEdge::Bottom => {
             match effective_pos {
                 Some((x, _)) => {
-                    let left = clamp_centered(x - mon_x, w, area_x, area_w);
+                    let rel = x - mon_x;
+                    let center = if rel < 0 { x } else { rel };
+                    let left = clamp_centered(center, w, area_x, area_w);
                     revealer.set_halign(gtk4::Align::Start);
                     revealer.set_margin_start(left);
                 }
@@ -462,12 +711,12 @@ fn place(revealer: &gtk4::Revealer, pos: Option<(i32, i32)>, card_w: i32, card_h
             }
             let vert_gap = match effective_pos {
                 Some((_, y)) => {
-                    let g = if edge == PanelEdge::Top {
-                        (y - mon_y) + 20
-                    } else if local_like {
-                        y + 20
+                    let g = if local_like {
+                        min_gap
+                    } else if edge == PanelEdge::Top {
+                        ((y - mon_y) + 20).max(floor_gap)
                     } else {
-                        (mon_h - (y - mon_y)) + 20
+                        ((mon_h - (y - mon_y)) + 20).max(floor_gap)
                     }
                     .max(0);
                     if card_h > 0 {
@@ -478,9 +727,9 @@ fn place(revealer: &gtk4::Revealer, pos: Option<(i32, i32)>, card_w: i32, card_h
                 }
                 _ => {
                     if edge == PanelEdge::Top {
-                        area_y.max(44)
+                        area_y.max(44).max(floor_gap)
                     } else {
-                        bottom_inset.max(44)
+                        bottom_inset.max(44).max(floor_gap)
                     }
                 }
             };
@@ -494,15 +743,20 @@ fn place(revealer: &gtk4::Revealer, pos: Option<(i32, i32)>, card_w: i32, card_h
             slide_in(revealer, edge, vert_gap, card_h);
         }
         PanelEdge::Left | PanelEdge::Right => {
-            let side_gap = match pos {
-                Some((x, _)) if !local => {
-                    if edge == PanelEdge::Left {
-                        (x - mon_x) + 20
-                    } else {
-                        (mon_w - (x - mon_x)) + 20
+            let side_gap = if local_like {
+                min_gap
+            } else {
+                match effective_pos {
+                    Some((x, _)) => {
+                        let global_gap = if edge == PanelEdge::Left {
+                            (x - mon_x) + 20
+                        } else {
+                            (mon_w - (x - mon_x)) + 20
+                        };
+                        global_gap.max(floor_gap)
                     }
+                    _ => margin.max(floor_gap),
                 }
-                _ => margin,
             };
             if edge == PanelEdge::Left {
                 revealer.set_halign(gtk4::Align::Start);
@@ -514,7 +768,9 @@ fn place(revealer: &gtk4::Revealer, pos: Option<(i32, i32)>, card_w: i32, card_h
             slide_in(revealer, edge, side_gap, w);
             match effective_pos {
                 Some((_, y)) => {
-                    let top = clamp_centered(y - mon_y, card_h, area_y, area_h);
+                    let rel = y - mon_y;
+                    let center = if rel < 0 { y } else { rel };
+                    let top = clamp_centered(center, card_h, area_y, area_h);
                     revealer.set_valign(gtk4::Align::Start);
                     revealer.set_margin_top(top);
                 }
@@ -536,6 +792,8 @@ fn place(revealer: &gtk4::Revealer, pos: Option<(i32, i32)>, card_w: i32, card_h
         w,
         card_h,
         local,
+        local_like,
+        thickness,
         edge = ?edge,
         margin,
         "popup placed"
@@ -590,7 +848,10 @@ pub(crate) fn hide_popup(
 
 #[cfg(test)]
 mod tests {
-    use super::{PanelEdge, clamp_centered, decide_edge, edge_from_qml_text, pick_monitor_index};
+    use super::{
+        PanelEdge, clamp_centered, decide_edge, edge_from_qml_text, is_panel_local,
+        pick_monitor_index, shell_hint_from_json, user_panel_hint_from_text,
+    };
 
     fn mons() -> Vec<(i32, i32, i32, i32, Option<&'static str>)> {
         vec![
@@ -695,6 +956,102 @@ mod tests {
         );
         assert_eq!(edge_from_qml_text("anchors { }"), None);
         assert_eq!(edge_from_qml_text("top: true bottom: true"), None);
+    }
+
+    #[test]
+    fn inir_material_bar_shapes() {
+        let top = serde_json::json!({
+            "panelFamily": "ii",
+            "material": { "bar": { "vertical": false, "bottom": false, "height": 40 } }
+        });
+        let hint = shell_hint_from_json(&top).unwrap();
+        assert_eq!(hint.edge, PanelEdge::Top);
+        assert_eq!(hint.thickness, 40);
+        let bottom = serde_json::json!({
+            "panelFamily": "ii",
+            "material": { "bar": { "vertical": false, "bottom": true, "height": 44 } }
+        });
+        assert_eq!(
+            shell_hint_from_json(&bottom).unwrap().edge,
+            PanelEdge::Bottom
+        );
+        let left = serde_json::json!({
+            "panelFamily": "ii",
+            "material": { "bar": { "vertical": true, "bottom": false, "height": 52 } }
+        });
+        assert_eq!(shell_hint_from_json(&left).unwrap().edge, PanelEdge::Left);
+        let right = serde_json::json!({
+            "panelFamily": "ii",
+            "material": { "bar": { "vertical": true, "bottom": true, "height": 52 } }
+        });
+        assert_eq!(shell_hint_from_json(&right).unwrap().edge, PanelEdge::Right);
+    }
+
+    #[test]
+    fn inir_family_bar_shapes() {
+        let waffle = serde_json::json!({
+            "panelFamily": "waffle",
+            "waffles": { "bar": { "bottom": true } }
+        });
+        assert_eq!(
+            shell_hint_from_json(&waffle).unwrap().edge,
+            PanelEdge::Bottom
+        );
+        let iris = serde_json::json!({
+            "panelFamily": "iris",
+            "iris": { "bar": { "position": "right", "height": 42 } }
+        });
+        let hint = shell_hint_from_json(&iris).unwrap();
+        assert_eq!(hint.edge, PanelEdge::Right);
+        assert_eq!(hint.thickness, 42);
+        let legacy = serde_json::json!({ "bar": { "position": "bottom", "height": 36 } });
+        let hint = shell_hint_from_json(&legacy).unwrap();
+        assert_eq!(hint.edge, PanelEdge::Bottom);
+        assert_eq!(hint.thickness, 36);
+        assert!(
+            shell_hint_from_json(&serde_json::json!({ "osd": { "position": "bottom" } })).is_none()
+        );
+    }
+
+    #[test]
+    fn user_panel_override_parse() {
+        let hint = user_panel_hint_from_text("edge=bottom\nmargin=10\nthickness=48\noutput=DP-1\n")
+            .unwrap();
+        assert_eq!(hint.edge, PanelEdge::Bottom);
+        assert_eq!(hint.margin, 10);
+        assert_eq!(hint.thickness, 48);
+        assert_eq!(hint.output.as_deref(), Some("DP-1"));
+        assert!(user_panel_hint_from_text("margin=4\n").is_none());
+        assert!(user_panel_hint_from_text("edge=diagonal\n").is_none());
+    }
+
+    #[test]
+    fn local_classification_uses_hint() {
+        assert!(is_panel_local(Some((1200, 20)), None));
+        assert!(is_panel_local(Some((24, 40)), None));
+        assert!(!is_panel_local(Some((20, 500)), None));
+        assert!(is_panel_local(Some((20, 500)), Some(PanelEdge::Right)));
+        assert!(is_panel_local(Some((20, 500)), Some(PanelEdge::Left)));
+        assert!(is_panel_local(Some((1200, 20)), Some(PanelEdge::Bottom)));
+        assert!(!is_panel_local(Some((1888, 950)), Some(PanelEdge::Right)));
+        assert!(!is_panel_local(Some((900, 1060)), Some(PanelEdge::Bottom)));
+        assert!(!is_panel_local(None, Some(PanelEdge::Bottom)));
+    }
+
+    #[test]
+    fn qml_position_string_detects_edge() {
+        assert_eq!(
+            edge_from_qml_text("barPosition: \"bottom\""),
+            Some(PanelEdge::Bottom)
+        );
+        assert_eq!(
+            edge_from_qml_text("position: \"right\""),
+            Some(PanelEdge::Right)
+        );
+        assert_eq!(
+            edge_from_qml_text("position: ScreenEdge.Top"),
+            Some(PanelEdge::Top)
+        );
     }
 
     #[test]

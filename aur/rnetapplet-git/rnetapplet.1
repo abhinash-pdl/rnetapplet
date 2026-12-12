@@ -1,0 +1,118 @@
+.TH RNETAPPLET 1 2026-12-12 rnetapplet 1.2.3
+.SH NAME
+rnetapplet \- NetworkManager tray applet for wlroots Wayland compositors
+.br
+rnetapplet-popup \- popup window and QR code scanner for rnetapplet
+.SH SYNOPSIS
+.B rnetapplet
+.RI [ OPTIONS ]
+.br
+.B rnetapplet-popup
+.RI [ OPTIONS ]
+.SH DESCRIPTION
+rnetapplet is a small system tray applet for managing network connections through
+NetworkManager on wlroots based Wayland compositors such as niri, Hyprland,
+Sway and river, as well as on COSMIC.
+.PP
+The resident tray process owns the NetworkManager connection, the
+StatusNotifierItem tray icon and a background tokio runtime; it never loads
+GTK. The network popup window and the QR code scanner each run in a separate
+.B rnetapplet-popup
+child process that renders models streamed over a pipe and sends commands
+back the same way. The popup is started hidden (prewarmed) shortly after the
+tray starts so the first click opens instantly; it exits after an idle
+timeout (90 seconds by default) and is respawned on the next click.
+.PP
+Features include connecting to wireless networks with inline passwords,
+hidden network forms, enterprise (802.1X) networks, hotspot creation and
+control, wired connection status, saved VPN connections, and QR code
+connect from a webcam or an image file.
+.SH OPTIONS
+.SS rnetapplet
+.TP
+.BI \-\-connect\-saved " SSID"
+Activate a saved NetworkManager profile and exit.
+.TP
+.BI \-\-psk " SECRET"
+With \fB\-\-connect\-saved\fR: stage the password for the attempt; it is
+stored only after the handshake succeeds.
+.TP
+.BI \-\-wifi " on|off"
+Set the Wi-Fi radio state and exit.
+.TP
+.B \-\-dump\-aps
+Scan and print visible access points, then exit.
+.TP
+.B \-\-hotspot\-test
+Create a hotspot, observe it, stop it, restore Wi-Fi, then exit.
+.TP
+.B \-\-no\-auto\-failover
+Do not nudge a saved network when connected but without internet access.
+.TP
+.BR \-h ", " \-\-help
+Print a help message and exit.
+.TP
+.BR \-V ", " \-\-version
+Print the version number and exit.
+.SS rnetapplet-popup
+.TP
+.B \-\-popup\-child
+Run the network popup window (spawned by the tray process).
+.TP
+.B \-\-prewarm
+Build the popup hidden so the first click maps instantly.
+.TP
+.BI \-\-popup\-x " PX"
+Popup anchor X coordinate (with \fB\-\-popup\-child\fR).
+.TP
+.BI \-\-popup\-y " PY"
+Popup anchor Y coordinate (with \fB\-\-popup\-child\fR).
+.TP
+.B \-\-scan\-qr
+Run the QR code scanner window and print the result as JSON.
+.TP
+.BI \-\-parent\-pid " PID"
+Watchdog parent pid (with \fB\-\-scan\-qr\fR).
+.TP
+.B \-\-camera\-test
+Probe the camera and QR decode path, then exit.
+.TP
+.B \-\-audit\-icons
+Check the icon theme for the symbols the popup needs, then exit.
+.SH ENVIRONMENT
+.TP
+.B RUST_LOG
+Tracing log filter (default: \fIinfo\fR), for example
+\fIRUST_LOG=rnetapplet=debug\fR.
+.TP
+.B RNETAPPLET_NO_AUTO_FAILOVER
+When set to \fI1\fR, disables the no-internet auto-failover nudge (same as
+\fB\-\-no\-auto\-failover\fR).
+.TP
+.B RNETAPPLET_POPUP_IDLE_SECS
+Popup idle exit timeout in seconds (default 90; 0 disables it).
+.TP
+.B RNETAPPLET_WAYLAND_DISPLAY
+Force the Wayland socket the popup child connects to.
+.TP
+.B RNETAPPLET_TRACE
+When set, enables per-frame popup animation tracing.
+.SH FILES
+.TP
+.I ~/.config/rnetapplet/panel
+Optional popup placement override. Lines are \fIedge=\fR (\fItop\fR,
+\fIbottom\fR, \fIleft\fR or \fIright\fR), \fImargin=\fR, \fIthickness=\fR
+and \fIoutput=\fR. Without it, placement is detected from the panel/shell
+configuration.
+.TP
+.I /usr/lib/systemd/user/rnetapplet.service
+systemd user unit for the tray daemon.
+.TP
+.I /usr/share/applications/rnetapplet.desktop
+Desktop entry used for session autostart.
+.SH SEE ALSO
+.BR NetworkManager (8),
+.BR nmcli (1),
+.BR nm-connection-editor (1)
+.SH AUTHORS
+rnetapplet contributors.
