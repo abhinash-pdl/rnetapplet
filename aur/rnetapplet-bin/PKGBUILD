@@ -21,8 +21,8 @@ source=("rnetapplet.1")
 sha256sums=('86e536c4ecc4cdcf13819d3ec23ef2f91281f9895fe48490d7e10166a637c149')
 source_x86_64=("$pkgname-$pkgver-x86_64-linux.tar.gz::https://github.com/abhinash-pdl/rnetapplet/releases/download/v$pkgver/rnetapplet-$pkgver-x86_64-linux.tar.gz")
 source_aarch64=("$pkgname-$pkgver-aarch64-linux.tar.gz::https://github.com/abhinash-pdl/rnetapplet/releases/download/v$pkgver/rnetapplet-$pkgver-aarch64-linux.tar.gz")
-sha256sums_x86_64=('300731f16b60e4d39489a634d5f9fde554f94c5ab1e4695d8721eebec634e264')
-sha256sums_aarch64=('1aea7e6658e2e91f61b9883e3163dc61c1ae1fb1c40f0bacbb48777361d77aaa')
+sha256sums_x86_64=('971723d6df27f0c25fafc86ae0d5dcf71b8029dca26eb4eb6fd28866d1fa41ac')
+sha256sums_aarch64=('5fdab55b044f0587ad4ce5ad98a7b4d39e593b645b481acc81bc91a1ca4436b6')
 
 package() {
   cd "$srcdir"/rnetapplet-$pkgver-*-linux

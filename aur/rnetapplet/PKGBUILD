@@ -18,7 +18,7 @@ optdepends=(
 conflicts=('rnetapplet-bin' 'rnetapplet-git')
 options=(!lto)
 source=("rnetapplet.1" "$pkgname-$pkgver.tar.gz::https://github.com/abhinash-pdl/rnetapplet/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('86e536c4ecc4cdcf13819d3ec23ef2f91281f9895fe48490d7e10166a637c149' 'a185d679a438fea56c43e44988c0c575b1062c832b1f7bf6d5e4614abc271910')
+sha256sums=('86e536c4ecc4cdcf13819d3ec23ef2f91281f9895fe48490d7e10166a637c149' '0811f5fac68b778c47134b9bf3be4937b78c06b5a60ae26635ff5ee71f4387a5')
 
 prepare() {
   cd "$pkgname-$pkgver"
