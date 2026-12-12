@@ -188,6 +188,55 @@ fn panel_hint() -> Option<PanelHint> {
     })
 }
 
+fn edge_from_qml_text(text: &str) -> Option<PanelEdge> {
+    let has = |edge: &str| {
+        text.contains(&format!("{edge}: true")) || text.contains(&format!("{edge}:true"))
+    };
+    let (top, bottom, left, right) = (has("top"), has("bottom"), has("left"), has("right"));
+    match (top, bottom, left, right) {
+        (true, false, _, _) => Some(PanelEdge::Top),
+        (false, true, _, _) => Some(PanelEdge::Bottom),
+        (_, _, true, false) => Some(PanelEdge::Left),
+        (_, _, false, true) => Some(PanelEdge::Right),
+        _ => None,
+    }
+}
+
+fn quickshell_hint_edge() -> Option<PanelEdge> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|home| std::path::PathBuf::from(home).join(".config"))
+        })?
+        .join("quickshell");
+    let mut files = Vec::new();
+    let mut stack = vec![(base, 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if depth < 3 {
+                    stack.push((path, depth + 1));
+                }
+            } else if path.extension().is_some_and(|e| e == "qml") {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files.iter().find_map(|f| {
+        std::fs::read_to_string(f)
+            .ok()
+            .and_then(|text| edge_from_qml_text(&text))
+    })
+}
+
 fn pick_monitor_index(
     monitors: &[(i32, i32, i32, i32, Option<&str>)],
     hint_output: Option<&str>,
@@ -387,13 +436,10 @@ fn place(revealer: &gtk4::Revealer, pos: Option<(i32, i32)>, card_w: i32, card_h
     };
     let w = if area_w > 0 { w.min(area_w) } else { w };
     let local = looks_panel_local(pos);
-    let edge = decide_edge(
-        local,
-        pos,
-        info.geo,
-        info.area,
-        hint.as_ref().map(|h| h.edge),
-    );
+    let local_like = local || pos.is_some_and(|(x, y)| (0..=64).contains(&y) && x > 160);
+    let effective_pos = if pos == Some((0, 0)) { None } else { pos };
+    let edge_hint = hint.as_ref().map(|h| h.edge).or_else(quickshell_hint_edge);
+    let edge = decide_edge(local_like, effective_pos, info.geo, info.area, edge_hint);
     let margin = hint.as_ref().map(|h| h.margin).unwrap_or(6);
 
     revealer.set_margin_start(0);
@@ -403,8 +449,8 @@ fn place(revealer: &gtk4::Revealer, pos: Option<(i32, i32)>, card_w: i32, card_h
 
     match edge {
         PanelEdge::Top | PanelEdge::Bottom => {
-            match pos {
-                Some((x, _)) if !local => {
+            match effective_pos {
+                Some((x, _)) => {
                     let left = clamp_centered(x - mon_x, w, area_x, area_w);
                     revealer.set_halign(gtk4::Align::Start);
                     revealer.set_margin_start(left);
@@ -414,10 +460,12 @@ fn place(revealer: &gtk4::Revealer, pos: Option<(i32, i32)>, card_w: i32, card_h
                     revealer.set_margin_end(right_inset + margin);
                 }
             }
-            let vert_gap = match pos {
-                Some((_, y)) if !local => {
+            let vert_gap = match effective_pos {
+                Some((_, y)) => {
                     let g = if edge == PanelEdge::Top {
                         (y - mon_y) + 20
+                    } else if local_like {
+                        y + 20
                     } else {
                         (mon_h - (y - mon_y)) + 20
                     }
@@ -430,9 +478,9 @@ fn place(revealer: &gtk4::Revealer, pos: Option<(i32, i32)>, card_w: i32, card_h
                 }
                 _ => {
                     if edge == PanelEdge::Top {
-                        area_y
+                        area_y.max(44)
                     } else {
-                        bottom_inset
+                        bottom_inset.max(44)
                     }
                 }
             };
@@ -464,8 +512,8 @@ fn place(revealer: &gtk4::Revealer, pos: Option<(i32, i32)>, card_w: i32, card_h
                 revealer.set_margin_end(side_gap);
             }
             slide_in(revealer, edge, side_gap, w);
-            match pos {
-                Some((_, y)) if !local => {
+            match effective_pos {
+                Some((_, y)) => {
                     let top = clamp_centered(y - mon_y, card_h, area_y, area_h);
                     revealer.set_valign(gtk4::Align::Start);
                     revealer.set_margin_top(top);
@@ -542,7 +590,7 @@ pub(crate) fn hide_popup(
 
 #[cfg(test)]
 mod tests {
-    use super::{PanelEdge, clamp_centered, decide_edge, pick_monitor_index};
+    use super::{PanelEdge, clamp_centered, decide_edge, edge_from_qml_text, pick_monitor_index};
 
     fn mons() -> Vec<(i32, i32, i32, i32, Option<&'static str>)> {
         vec![
@@ -629,6 +677,24 @@ mod tests {
         assert_eq!(clamp_centered(950, 530, 0, 1080), 1080 - 530);
         assert_eq!(clamp_centered(500, 2000, 10, 1000), 10);
         assert_eq!(clamp_centered(500, 0, 10, 1000), 10);
+    }
+
+    #[test]
+    fn qml_anchor_text_detects_bar_edge() {
+        assert_eq!(
+            edge_from_qml_text("anchors { top: true; left: true; right: true }"),
+            Some(PanelEdge::Top)
+        );
+        assert_eq!(
+            edge_from_qml_text("anchors { bottom: true; left: true }"),
+            Some(PanelEdge::Bottom)
+        );
+        assert_eq!(
+            edge_from_qml_text("anchors { right: true; top: true; bottom: true }"),
+            Some(PanelEdge::Right)
+        );
+        assert_eq!(edge_from_qml_text("anchors { }"), None);
+        assert_eq!(edge_from_qml_text("top: true bottom: true"), None);
     }
 
     #[test]
