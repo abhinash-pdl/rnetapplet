@@ -124,19 +124,19 @@ install it:
 
 ```sh
 curl -LO \
-  https://github.com/abhinash-pdl/rnetapplet/releases/download/v1.2.2/rnetapplet-1.2.2-x86_64-linux.tar.gz
+  https://github.com/abhinash-pdl/rnetapplet/releases/download/v1.2.3/rnetapplet-1.2.3-x86_64-linux.tar.gz
 curl -LO \
-  https://github.com/abhinash-pdl/rnetapplet/releases/download/v1.2.2/rnetapplet-1.2.2-x86_64-linux.tar.gz.sha256
-sha256sum -c rnetapplet-1.2.2-x86_64-linux.tar.gz.sha256
-tar xzf rnetapplet-1.2.2-x86_64-linux.tar.gz
-cd rnetapplet-1.2.2-x86_64-linux
+  https://github.com/abhinash-pdl/rnetapplet/releases/download/v1.2.3/rnetapplet-1.2.3-x86_64-linux.tar.gz.sha256
+sha256sum -c rnetapplet-1.2.3-x86_64-linux.tar.gz.sha256
+tar xzf rnetapplet-1.2.3-x86_64-linux.tar.gz
+cd rnetapplet-1.2.3-x86_64-linux
 sudo install -Dm755 rnetapplet /usr/bin/rnetapplet
 sudo install -Dm755 rnetapplet-popup /usr/bin/rnetapplet-popup
 sudo install -Dm644 rnetapplet.desktop /usr/share/applications/rnetapplet.desktop
 sudo install -Dm644 rnetapplet.service /usr/lib/systemd/user/rnetapplet.service
 ```
 
-On 64-bit ARM machines, use the `rnetapplet-1.2.2-aarch64-linux.tar.gz`
+On 64-bit ARM machines, use the `rnetapplet-1.2.3-aarch64-linux.tar.gz`
 asset from the same release instead (same steps, same checksum flow with
 its own `.sha256` file).
 
@@ -167,6 +167,24 @@ sudo make install    # installs to /usr by default, honours PREFIX/DESTDIR
 - `/usr/lib/systemd/user/rnetapplet.service`
 
 Uninstall with `sudo make uninstall`.
+
+### Arch Linux (PKGBUILDs)
+
+AUR-style PKGBUILDs for local builds live in `aur/` (they are not published
+to the AUR):
+
+- `aur/rnetapplet` — build from the tagged source tarball:
+  `cd aur/rnetapplet && makepkg -si`
+- `aur/rnetapplet-bin` — install the prebuilt release binaries (no
+  compilation): `cd aur/rnetapplet-bin && makepkg -si`
+- `aur/rnetapplet-git` — build the latest git snapshot:
+  `cd aur/rnetapplet-git && makepkg -si`
+
+`makepkg -s` installs dependencies with sudo. Source and git builds need
+network access once to fetch crates. All variants install a man page
+(`rnetapplet.1`, also linked as `rnetapplet-popup.1`). On each release, CI
+automatically updates the versions and checksums in the README and the
+PKGBUILDs (`packaging/bump_release.py`).
 
 ## Autostart
 
@@ -265,7 +283,7 @@ rnetapplet --connect-saved "SSID"
 
 Environment variables: `RUST_LOG` (log filter, default `info`),
 `RNETAPPLET_NO_AUTO_FAILOVER=1` (disable the no-internet failover nudge),
-`RNETAPPLET_POPUP_IDLE_SECS` (popup idle exit timeout, default 180;
+`RNETAPPLET_POPUP_IDLE_SECS` (popup idle exit timeout, default 90;
 0 disables), `RNETAPPLET_WAYLAND_DISPLAY` (force the Wayland socket the
 popup child connects to), and `RNETAPPLET_TRACE=1` (per-frame animation
 tracing).
@@ -277,8 +295,8 @@ The applet is two processes so the always-on part stays lean:
 | Process | Measured RSS | Notes |
 |---|---|---|
 | `rnetapplet` (tray daemon) | ~11–14 MB | Links 5 shared libraries; no GTK. Target: stay under 30 MB. |
-| `rnetapplet-popup` (window, prewarmed) | ~55 MB | Hidden and ready for instant opens; ~35 MB proportional set size (PSS), since most of the footprint is the GTK stack shared with every other GTK app. |
-| `rnetapplet-popup` (window, open) | ~76 MB | After the first open it stays ~76 MB while reused; on close it hides, and exits after the idle timeout (180 s by default) so the memory is reclaimed. |
+| `rnetapplet-popup` (window, prewarmed) | ~60 MB | Hidden and ready for instant opens; ~20 MB proportional set size (PSS), since most of the footprint is the GTK stack shared with every other GTK app. |
+| `rnetapplet-popup` (window, open) | ~80 MB | After the first open, the hidden popup retains ~73 MB (widget and icon caches stay resident for instant reopen) until it exits after the idle timeout (90 s by default), which reclaims all of it; the next open spawns a fresh ~60 MB prewarm. |
 
 Measured on Arch Linux, 2026-12-12 (`grep VmRSS /proc/<pid>/status`;
 proportional size via `/proc/<pid>/smaps_rollup` `Pss` line). The tray

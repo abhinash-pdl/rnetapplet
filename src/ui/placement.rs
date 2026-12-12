@@ -494,6 +494,15 @@ fn place(revealer: &gtk4::Revealer, pos: Option<(i32, i32)>, card_w: i32, card_h
     );
 }
 
+fn purge_allocator_arenas() {
+    use tikv_jemalloc_ctl::{Access, AsName};
+    let nn: u32 = b"arenas.narenas\0".name().read().unwrap_or(0);
+    for i in 0..nn {
+        let pg = format!("arena.{i}.purge\0");
+        let _ = pg.as_bytes().name().write(0u64);
+    }
+}
+
 pub(crate) fn hide_popup(
     window: &gtk4::ApplicationWindow,
     outer: &gtk4::Revealer,
@@ -525,6 +534,7 @@ pub(crate) fn hide_popup(
         move || {
             if seen.get() == g {
                 window.set_visible(false);
+                purge_allocator_arenas();
             }
         },
     );

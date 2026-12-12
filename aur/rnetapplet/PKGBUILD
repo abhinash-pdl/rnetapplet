@@ -1,0 +1,53 @@
+# Maintainer: Abhinash Pdl
+
+pkgname=rnetapplet
+pkgver=1.2.3
+pkgrel=1
+pkgdesc="Native Rust NetworkManager tray applet for wlroots Wayland compositors"
+arch=('x86_64' 'aarch64')
+url="https://github.com/abhinash-pdl/rnetapplet"
+license=('MIT')
+depends=('cairo' 'gcc-libs' 'glibc' 'glib2' 'gtk4' 'gtk4-layer-shell' 'wayland')
+makedepends=('cargo' 'clang' 'pkgconf')
+optdepends=(
+  'networkmanager: NetworkManager daemon (required at runtime)'
+  'libnotify: desktop notifications for hotspot failures'
+  'nm-connection-editor: settings editor shortcut'
+  'xdg-utils: for opening URLs'
+)
+conflicts=('rnetapplet-bin' 'rnetapplet-git')
+options=(!lto)
+source=("rnetapplet.1" "$pkgname-$pkgver.tar.gz::https://github.com/abhinash-pdl/rnetapplet/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('74bfe153688d393b31dbeaaef903e34cd7b64069a5677be469d8527f4c2884c5' 'bc7024509189fe72f22d1e2b752ad9b3fcd161cfac6607433a899fda9bc13b5a')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc --print host-tuple)"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release --bin rnetapplet
+  cargo build --frozen --release --features popup --bin rnetapplet-popup
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --features popup
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 target/release/rnetapplet "$pkgdir/usr/bin/rnetapplet"
+  install -Dm755 target/release/rnetapplet-popup "$pkgdir/usr/bin/rnetapplet-popup"
+  install -Dm644 packaging/rnetapplet.desktop "$pkgdir/usr/share/applications/rnetapplet.desktop"
+  install -Dm644 packaging/rnetapplet.service "$pkgdir/usr/lib/systemd/user/rnetapplet.service"
+  install -Dm644 LICENSE-MIT "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 "$srcdir/rnetapplet.1" "$pkgdir/usr/share/man/man1/rnetapplet.1"
+  ln -s rnetapplet.1 "$pkgdir/usr/share/man/man1/rnetapplet-popup.1"
+}

@@ -370,7 +370,7 @@ pub fn run(
         let idle_secs: u32 = std::env::var("RNETAPPLET_POPUP_IDLE_SECS")
             .ok()
             .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(180);
+            .unwrap_or(90);
         let idle_source: Rc<RefCell<Option<gtk4::glib::SourceId>>> = Rc::new(RefCell::new(None));
         let arm_idle = {
             let app = app.clone();
@@ -389,6 +389,13 @@ pub fn run(
                     old.remove();
                 }
                 let id = gtk4::glib::timeout_add_seconds_local_once(idle_secs, move || {
+                    tracing::debug!(
+                        visible = vis.get(),
+                        gen = gen_now.get(),
+                        seen,
+                        idle_secs,
+                        "popup idle timer fired"
+                    );
                     if !vis.get() && gen_now.get() == seen {
                         app.quit();
                     }

@@ -89,7 +89,23 @@ fn audit_icons() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn tune_allocator_return_memory() {
+    use tikv_jemalloc_ctl::{Access, AsName};
+    let nn: u32 = b"arenas.narenas\0".name().read().unwrap_or(0);
+    for i in 0..nn {
+        let dd = format!("arena.{i}.dirty_decay_ms\0");
+        let mz = format!("arena.{i}.muzzy_decay_ms\0");
+        let pg = format!("arena.{i}.purge\0");
+        let _ = dd.as_bytes().name().write(250isize);
+        let _ = mz.as_bytes().name().write(0isize);
+        let _ = pg.as_bytes().name().write(0u64);
+    }
+    let _ = b"arenas.dirty_decay_ms\0".name().write(250isize);
+    let _ = b"arenas.muzzy_decay_ms\0".name().write(0isize);
+}
+
 fn main() -> anyhow::Result<()> {
+    tune_allocator_return_memory();
     unsafe {
         libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
     }
