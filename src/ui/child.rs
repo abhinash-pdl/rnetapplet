@@ -1,8 +1,59 @@
+use gtk4::prelude::*;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use super::run;
 use crate::state::{BackendCmd, Model, UiEvent};
+
+fn graphics_state() -> Option<(String, i32)> {
+    if gtk4::init().is_err() {
+        return None;
+    }
+    let display = gtk4::gdk::Display::default()?;
+    let monitors = display.monitors();
+    if monitors.n_items() == 0 {
+        return None;
+    }
+    let theme = gtk4::IconTheme::for_display(&display);
+    if !theme.has_icon("network-wireless-signal-ok-symbolic")
+        || !theme.has_icon("network-wireless-symbolic")
+    {
+        return None;
+    }
+    let settings = gtk4::Settings::default()?;
+    let theme_name = settings.gtk_theme_name()?;
+    let icon_name = settings.gtk_icon_theme_name()?;
+    if theme_name.is_empty() || icon_name.is_empty() {
+        return None;
+    }
+    let scale = monitors
+        .item(0)
+        .and_then(|obj| obj.downcast::<gtk4::gdk::Monitor>().ok())
+        .map(|monitor| monitor.scale_factor())
+        .unwrap_or(1);
+    Some((format!("{theme_name}/{icon_name}"), scale))
+}
+
+fn wait_for_graphics(prewarm: bool) {
+    let budget_secs = if prewarm { 20 } else { 3 };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(budget_secs);
+    let mut previous: Option<(String, i32)> = None;
+    loop {
+        let state = graphics_state();
+        if state.is_some() && state == previous {
+            return;
+        }
+        previous = state;
+        if std::time::Instant::now() >= deadline {
+            tracing::warn!(
+                budget_secs,
+                "graphics/theme not ready; starting popup anyway"
+            );
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
 
 pub(crate) fn run_popup_child(pos: Option<(i32, i32)>, prewarm: bool) -> anyhow::Result<()> {
     let ppid = std::os::unix::process::parent_id();
@@ -99,6 +150,8 @@ pub(crate) fn run_popup_child(pos: Option<(i32, i32)>, prewarm: bool) -> anyhow:
             let _ = guard.flush();
         }
     });
+
+    wait_for_graphics(prewarm);
 
     let visible = Arc::new(AtomicBool::new(false));
     let frozen = Arc::new(AtomicBool::new(false));

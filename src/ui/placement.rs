@@ -142,11 +142,19 @@ enum PanelEdge {
     Right,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AlongAxis {
+    Start,
+    End,
+    Center,
+}
+
 struct PanelHint {
     edge: PanelEdge,
     margin: i32,
     output: Option<String>,
     thickness: i32,
+    along: AlongAxis,
 }
 
 fn config_base() -> Option<std::path::PathBuf> {
@@ -181,6 +189,7 @@ fn user_panel_hint_from_text(text: &str) -> Option<PanelHint> {
         margin: 8,
         output: None,
         thickness: 0,
+        along: AlongAxis::End,
     };
     let mut have_edge = false;
     for line in text.lines() {
@@ -202,6 +211,13 @@ fn user_panel_hint_from_text(text: &str) -> Option<PanelHint> {
                 if let Ok(t) = value.parse::<i32>() {
                     hint.thickness = t.clamp(0, 160);
                 }
+            }
+            "along" => {
+                hint.along = match value.to_ascii_lowercase().as_str() {
+                    "start" | "left" | "top" => AlongAxis::Start,
+                    "center" | "centre" => AlongAxis::Center,
+                    _ => AlongAxis::End,
+                };
             }
             "output" if !value.is_empty() && value != "All" => {
                 hint.output = Some(value.to_string());
@@ -243,7 +259,74 @@ fn panel_hint() -> Option<PanelHint> {
         margin: margin.saturating_add(4).max(6),
         output,
         thickness: 0,
+        along: AlongAxis::End,
     })
+}
+
+fn waybar_quoted_after(text: &str, key: &str) -> Option<String> {
+    let at = text.find(&format!("\"{key}\""))?;
+    let rest = &text[at..];
+    let colon = rest.find(':')?;
+    let rest = rest[colon + 1..].trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn waybar_number_after(text: &str, key: &str) -> Option<i32> {
+    let at = text.find(&format!("\"{key}\""))?;
+    let rest = &text[at..];
+    let colon = rest.find(':')?;
+    let rest = rest[colon + 1..].trim_start();
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse::<i32>().ok()
+}
+
+fn waybar_list_has(text: &str, key: &str) -> bool {
+    let Some(at) = text.find(&format!("\"{key}\"")) else {
+        return false;
+    };
+    let rest = &text[at..];
+    let Some(open) = rest.find('[') else {
+        return false;
+    };
+    let Some(close) = rest[open..].find(']') else {
+        return false;
+    };
+    rest[open..open + close].contains("tray")
+}
+
+fn panel_hint_from_waybar_text(text: &str) -> PanelHint {
+    let edge = waybar_quoted_after(text, "position")
+        .and_then(|value| edge_from_str(&value))
+        .unwrap_or(PanelEdge::Top);
+    let thickness = waybar_number_after(text, "height")
+        .filter(|height| (10..=200).contains(height))
+        .unwrap_or(0);
+    let along = if waybar_list_has(text, "modules-left") {
+        AlongAxis::Start
+    } else if waybar_list_has(text, "modules-center") {
+        AlongAxis::Center
+    } else {
+        AlongAxis::End
+    };
+    PanelHint {
+        edge,
+        margin: 8,
+        output: None,
+        thickness,
+        along,
+    }
+}
+
+fn waybar_panel_hint() -> Option<PanelHint> {
+    let base = config_base()?.join("waybar");
+    for name in ["config.jsonc", "config.json", "config"] {
+        if let Ok(text) = std::fs::read_to_string(base.join(name)) {
+            return Some(panel_hint_from_waybar_text(&text));
+        }
+    }
+    None
 }
 
 fn json_edge(value: &serde_json::Value) -> Option<PanelEdge> {
@@ -291,6 +374,7 @@ fn shell_hint_from_json(value: &serde_json::Value) -> Option<PanelHint> {
         margin: 8,
         output: None,
         thickness,
+        along: AlongAxis::End,
     };
     if let Some(bar) = obj.get("bar")
         && let Some((edge, thickness)) = edge_from_bar_obj(bar)
@@ -399,6 +483,7 @@ fn shell_panel_hint() -> Option<PanelHint> {
         margin: 8,
         output: None,
         thickness: 0,
+        along: AlongAxis::End,
     })
 }
 
@@ -454,6 +539,10 @@ fn quickshell_hint_edge() -> Option<PanelEdge> {
             .ok()
             .and_then(|text| edge_from_qml_text(&text))
     })
+}
+
+fn item_local_unknown(pos: Option<(i32, i32)>) -> bool {
+    pos.is_some_and(|(x, y)| x.abs() <= 64 && y.abs() <= 64)
 }
 
 fn is_panel_local(pos: Option<(i32, i32)>, hint: Option<PanelEdge>) -> bool {
@@ -531,10 +620,6 @@ fn monitor_for(hint: Option<&PanelHint>, pos: Option<(i32, i32)>) -> Option<Moni
         geo: entry.geo,
         area: entry.area,
     })
-}
-
-fn looks_panel_local(pos: Option<(i32, i32)>) -> bool {
-    pos.is_none_or(|(x, y)| x.abs() <= 160 && y.abs() <= 160)
 }
 
 pub(crate) fn place_near(revealer: &gtk4::Revealer, x: i32, y: i32, card_w: i32, card_h: i32) {
@@ -618,6 +703,35 @@ fn decide_edge(
     }
 }
 
+fn fallback_gap(thickness: i32, margin: i32, inset: i32) -> i32 {
+    let base = if thickness > 0 {
+        thickness + margin.max(6)
+    } else {
+        44
+    };
+    inset.max(base)
+}
+
+fn gap_from_start(click: i32, mon_start: i32) -> i32 {
+    let off = if click >= mon_start {
+        click - mon_start
+    } else {
+        click
+    };
+    off + 20
+}
+
+fn gap_from_end(click: i32, mon_start: i32, mon_len: i32, thickness: i32, margin: i32) -> i32 {
+    let rel = click - mon_start;
+    if rel > mon_len - 160 && rel <= mon_len {
+        (mon_len - rel) + 20
+    } else if thickness > 0 {
+        (thickness - click).max(0) + 20
+    } else {
+        fallback_gap(thickness, margin, 0)
+    }
+}
+
 fn clamp_centered(center: i32, size: i32, area_start: i32, area_len: i32) -> i32 {
     if size <= 0 || area_len <= size {
         return area_start;
@@ -628,6 +742,7 @@ fn clamp_centered(center: i32, size: i32, area_start: i32, area_len: i32) -> i32
 fn place(revealer: &gtk4::Revealer, pos: Option<(i32, i32)>, card_w: i32, card_h: i32) {
     let hint = user_panel_hint()
         .or_else(panel_hint)
+        .or_else(waybar_panel_hint)
         .or_else(shell_panel_hint);
     let Some(info) = monitor_for(hint.as_ref(), pos) else {
         tracing::warn!("no monitor found; skipping popup placement");
@@ -640,7 +755,6 @@ fn place(revealer: &gtk4::Revealer, pos: Option<(i32, i32)>, card_w: i32, card_h
         return;
     };
     let (mon_x, mon_y, mon_w, mon_h) = info.geo;
-    let local = looks_panel_local(pos);
     let local_like = is_panel_local(pos, hint.as_ref().map(|h| h.edge));
     let effective_pos = if pos == Some((0, 0)) { None } else { pos };
     let edge = decide_edge(
@@ -652,12 +766,7 @@ fn place(revealer: &gtk4::Revealer, pos: Option<(i32, i32)>, card_w: i32, card_h
     );
     let margin = hint.as_ref().map(|h| h.margin).unwrap_or(6);
     let thickness = hint.as_ref().map(|h| h.thickness).unwrap_or(0);
-    let min_gap = if thickness > 0 {
-        thickness + margin.max(6)
-    } else {
-        48
-    };
-    let floor_gap = if thickness > 0 { min_gap } else { 0 };
+    let along = hint.as_ref().map(|h| h.along).unwrap_or(AlongAxis::End);
     let (mut inset_l, mut inset_r, mut inset_t, mut inset_b) = (0, 0, 0, 0);
     if !local_like && let Some((x, y)) = pos {
         let rel_x = x - mon_x;
@@ -697,26 +806,33 @@ fn place(revealer: &gtk4::Revealer, pos: Option<(i32, i32)>, card_w: i32, card_h
     match edge {
         PanelEdge::Top | PanelEdge::Bottom => {
             match effective_pos {
-                Some((x, _)) => {
+                Some((x, _)) if !item_local_unknown(effective_pos) => {
                     let rel = x - mon_x;
                     let center = if rel < 0 { x } else { rel };
                     let left = clamp_centered(center, w, area_x, area_w);
                     revealer.set_halign(gtk4::Align::Start);
                     revealer.set_margin_start(left);
                 }
-                _ => {
-                    revealer.set_halign(gtk4::Align::End);
-                    revealer.set_margin_end(right_inset + margin);
-                }
+                _ => match along {
+                    AlongAxis::Start => {
+                        revealer.set_halign(gtk4::Align::Start);
+                        revealer.set_margin_start(area_x + margin);
+                    }
+                    AlongAxis::Center => {
+                        revealer.set_halign(gtk4::Align::Center);
+                    }
+                    AlongAxis::End => {
+                        revealer.set_halign(gtk4::Align::End);
+                        revealer.set_margin_end(right_inset + margin);
+                    }
+                },
             }
             let vert_gap = match effective_pos {
                 Some((_, y)) => {
-                    let g = if local_like {
-                        min_gap
-                    } else if edge == PanelEdge::Top {
-                        ((y - mon_y) + 20).max(floor_gap)
+                    let g = if edge == PanelEdge::Top {
+                        gap_from_start(y, mon_y)
                     } else {
-                        ((mon_h - (y - mon_y)) + 20).max(floor_gap)
+                        gap_from_end(y, mon_y, mon_h, thickness, margin)
                     }
                     .max(0);
                     if card_h > 0 {
@@ -727,9 +843,9 @@ fn place(revealer: &gtk4::Revealer, pos: Option<(i32, i32)>, card_w: i32, card_h
                 }
                 _ => {
                     if edge == PanelEdge::Top {
-                        area_y.max(44).max(floor_gap)
+                        fallback_gap(thickness, margin, area_y)
                     } else {
-                        bottom_inset.max(44).max(floor_gap)
+                        fallback_gap(thickness, margin, bottom_inset)
                     }
                 }
             };
@@ -743,19 +859,20 @@ fn place(revealer: &gtk4::Revealer, pos: Option<(i32, i32)>, card_w: i32, card_h
             slide_in(revealer, edge, vert_gap, card_h);
         }
         PanelEdge::Left | PanelEdge::Right => {
-            let side_gap = if local_like {
-                min_gap
-            } else {
-                match effective_pos {
-                    Some((x, _)) => {
-                        let global_gap = if edge == PanelEdge::Left {
-                            (x - mon_x) + 20
-                        } else {
-                            (mon_w - (x - mon_x)) + 20
-                        };
-                        global_gap.max(floor_gap)
+            let side_gap = match effective_pos {
+                Some((x, _)) => {
+                    if edge == PanelEdge::Left {
+                        gap_from_start(x, mon_x).max(0)
+                    } else {
+                        gap_from_end(x, mon_x, mon_w, thickness, margin).max(0)
                     }
-                    _ => margin.max(floor_gap),
+                }
+                _ => {
+                    if edge == PanelEdge::Left {
+                        fallback_gap(thickness, margin, area_x)
+                    } else {
+                        fallback_gap(thickness, margin, right_inset)
+                    }
                 }
             };
             if edge == PanelEdge::Left {
@@ -767,17 +884,26 @@ fn place(revealer: &gtk4::Revealer, pos: Option<(i32, i32)>, card_w: i32, card_h
             }
             slide_in(revealer, edge, side_gap, w);
             match effective_pos {
-                Some((_, y)) => {
+                Some((_, y)) if !item_local_unknown(effective_pos) => {
                     let rel = y - mon_y;
                     let center = if rel < 0 { y } else { rel };
                     let top = clamp_centered(center, card_h, area_y, area_h);
                     revealer.set_valign(gtk4::Align::Start);
                     revealer.set_margin_top(top);
                 }
-                _ => {
-                    revealer.set_valign(gtk4::Align::Start);
-                    revealer.set_margin_top(area_y + margin);
-                }
+                _ => match along {
+                    AlongAxis::Start => {
+                        revealer.set_valign(gtk4::Align::Start);
+                        revealer.set_margin_top(area_y + margin);
+                    }
+                    AlongAxis::Center => {
+                        revealer.set_valign(gtk4::Align::Center);
+                    }
+                    AlongAxis::End => {
+                        revealer.set_valign(gtk4::Align::End);
+                        revealer.set_margin_bottom(bottom_inset + margin);
+                    }
+                },
             }
         }
     }
@@ -791,9 +917,9 @@ fn place(revealer: &gtk4::Revealer, pos: Option<(i32, i32)>, card_w: i32, card_h
         area = ?info.area,
         w,
         card_h,
-        local,
         local_like,
         thickness,
+        along = ?along,
         edge = ?edge,
         margin,
         "popup placed"
@@ -849,8 +975,10 @@ pub(crate) fn hide_popup(
 #[cfg(test)]
 mod tests {
     use super::{
-        PanelEdge, clamp_centered, decide_edge, edge_from_qml_text, is_panel_local,
-        pick_monitor_index, shell_hint_from_json, user_panel_hint_from_text,
+        AlongAxis, PanelEdge, clamp_centered, decide_edge, edge_from_qml_text, fallback_gap,
+        gap_from_end, gap_from_start, is_panel_local, item_local_unknown,
+        panel_hint_from_waybar_text, pick_monitor_index, shell_hint_from_json,
+        user_panel_hint_from_text,
     };
 
     fn mons() -> Vec<(i32, i32, i32, i32, Option<&'static str>)> {
@@ -1052,6 +1180,72 @@ mod tests {
             edge_from_qml_text("position: ScreenEdge.Top"),
             Some(PanelEdge::Top)
         );
+    }
+
+    #[test]
+    fn fallback_gap_tracks_bar_thickness() {
+        assert_eq!(fallback_gap(28, 8, 0), 36);
+        assert_eq!(fallback_gap(40, 8, 0), 48);
+        assert_eq!(fallback_gap(0, 6, 0), 44);
+        assert_eq!(fallback_gap(28, 8, 50), 50);
+    }
+
+    #[test]
+    fn item_local_coords_are_position_unknown() {
+        assert!(item_local_unknown(Some((24, 20))));
+        assert!(item_local_unknown(Some((0, 0))));
+        assert!(!item_local_unknown(Some((24, 500))));
+        assert!(!item_local_unknown(Some((1200, 20))));
+        assert!(!item_local_unknown(Some((1888, 950))));
+        assert!(!item_local_unknown(None));
+    }
+
+    #[test]
+    fn waybar_config_gives_edge_height_and_tray_side() {
+        let text = r#"{
+            // bar setup
+            "position": "top",
+            "height": 32,
+            "modules-left": ["custom/arch", "niri/workspaces"],
+            "modules-center": ["clock"],
+            "modules-right": ["pulseaudio", "tray", "battery"],
+        }"#;
+        let hint = panel_hint_from_waybar_text(text);
+        assert_eq!(hint.edge, PanelEdge::Top);
+        assert_eq!(hint.thickness, 32);
+        assert_eq!(hint.along, AlongAxis::End);
+        let left_tray = panel_hint_from_waybar_text(
+            r#"{"position":"bottom","modules-left":["tray","clock"],"modules-right":["battery"]}"#,
+        );
+        assert_eq!(left_tray.edge, PanelEdge::Bottom);
+        assert_eq!(left_tray.along, AlongAxis::Start);
+        let center_tray = panel_hint_from_waybar_text(
+            r#"{"position":"left","modules-center":["tray"],"modules-right":[]}"#,
+        );
+        assert_eq!(center_tray.edge, PanelEdge::Left);
+        assert_eq!(center_tray.along, AlongAxis::Center);
+        let defaulted = panel_hint_from_waybar_text("{}");
+        assert_eq!(defaulted.edge, PanelEdge::Top);
+        assert_eq!(defaulted.thickness, 0);
+    }
+
+    #[test]
+    fn user_override_along_axis() {
+        let hint = user_panel_hint_from_text("edge=top\nalong=start\n").unwrap();
+        assert_eq!(hint.along, AlongAxis::Start);
+        let hint = user_panel_hint_from_text("edge=left\nalong=center\n").unwrap();
+        assert_eq!(hint.along, AlongAxis::Center);
+    }
+
+    #[test]
+    fn gaps_follow_the_click() {
+        assert_eq!(gap_from_start(4, 0), 24);
+        assert_eq!(gap_from_start(28, 0), 48);
+        assert_eq!(gap_from_start(1108, 1080), 48);
+        assert_eq!(gap_from_end(1060, 0, 1080, 32, 8), 40);
+        assert_eq!(gap_from_end(28, 0, 1080, 32, 8), 24);
+        assert_eq!(gap_from_end(4, 0, 1080, 32, 8), 48);
+        assert_eq!(gap_from_end(20, 0, 1080, 0, 8), 44);
     }
 
     #[test]

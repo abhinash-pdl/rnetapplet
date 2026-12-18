@@ -332,6 +332,13 @@ impl ksni::Tray for RnetTray {
         items.push(MenuItem::Separator);
         items.extend(vec![
             StandardItem {
+                label: "Restart applet".into(),
+                icon_name: "system-restart-symbolic".into(),
+                activate: Box::new(|tray: &mut Self| tray.emit(BackendCmd::RestartApplet)),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
                 label: "Quit".into(),
                 icon_name: "application-exit".into(),
                 activate: Box::new(|tray: &mut Self| tray.emit(BackendCmd::Quit)),

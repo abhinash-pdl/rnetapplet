@@ -267,7 +267,7 @@ Hyprland: the same command in `exec-once`).
 
 - Left-click the tray icon to open or close the popup.
 - Click anywhere outside the popup to dismiss it.
-- Right-click the tray icon for the context menu (Open, Enable Wi-Fi, Rescan, Start/Stop Hotspot when a hotspot is saved or active, Quit).
+- Right-click the tray icon for the context menu (Open, Enable Wi-Fi, Rescan, Start/Stop Hotspot when a hotspot is saved or active, Restart applet, Quit).
 - Click a network row (or its chevron) to expand its details.
 - Use the row's Connect button to connect: saved and open networks connect
   immediately; secured networks reveal an inline password field first.
@@ -288,19 +288,21 @@ Environment variables: `RUST_LOG` (log filter, default `info`),
 popup child connects to), and `RNETAPPLET_TRACE=1` (per-frame animation
 tracing).
 
-The popup anchors next to the tray icon automatically (panel edge and bar
-thickness are detected from COSMIC and Quickshell shell configs, including
-iNiR). If your shell gives it no usable position, override it in
-`~/.config/rnetapplet/panel`:
+The popup anchors next to the tray icon automatically (panel edge, bar
+thickness and tray position are detected from COSMIC, Waybar and Quickshell
+shell configs, including iNiR). If your shell gives it no usable position,
+override it in `~/.config/rnetapplet/panel`:
 
 ```
 edge=bottom
 margin=8
 thickness=48
+along=end
 output=HDMI-A-1
 ```
 
-`edge` is `top`, `bottom`, `left` or `right`; the other keys are optional.
+`edge` is `top`, `bottom`, `left` or `right`, `along` is `start`, `end` or
+`center`; the other keys are optional.
 
 ## Memory
 

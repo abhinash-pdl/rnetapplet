@@ -342,6 +342,7 @@ pub enum BackendCmd {
     DeactivateVpn(String),
     PopupVisibility(bool),
     ScanFrozen(bool),
+    RestartApplet,
     Quit,
 }
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

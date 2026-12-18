@@ -11,6 +11,12 @@ pub(crate) struct SessionEnv {
     pub xdg_current_desktop: Option<String>,
     pub dbus_session_bus_address: Option<String>,
     pub xdg_runtime_dir: Option<String>,
+    pub gtk_theme: Option<String>,
+    pub gtk_icon_theme: Option<String>,
+    pub gdk_scale: Option<String>,
+    pub gdk_dpi_scale: Option<String>,
+    pub xcursor_theme: Option<String>,
+    pub xcursor_size: Option<String>,
 }
 
 const COMPOSITORS: &[&str] = &[
@@ -158,6 +164,12 @@ struct Compositor {
     desktop: Option<String>,
     x11_display: Option<String>,
     dbus: Option<String>,
+    gtk_theme: Option<String>,
+    gtk_icon_theme: Option<String>,
+    gdk_scale: Option<String>,
+    gdk_dpi_scale: Option<String>,
+    xcursor_theme: Option<String>,
+    xcursor_size: Option<String>,
 }
 
 fn parse_unix_sockets(table: &str) -> HashMap<String, PathBuf> {
@@ -324,9 +336,200 @@ fn scan_compositors() -> Vec<Compositor> {
             desktop: env.get("XDG_CURRENT_DESKTOP").cloned(),
             x11_display: env.get("DISPLAY").cloned(),
             dbus: env.get("DBUS_SESSION_BUS_ADDRESS").cloned(),
+            gtk_theme: env.get("GTK_THEME").cloned(),
+            gtk_icon_theme: env.get("GTK_ICON_THEME").cloned(),
+            gdk_scale: env.get("GDK_SCALE").cloned(),
+            gdk_dpi_scale: env.get("GDK_DPI_SCALE").cloned(),
+            xcursor_theme: env.get("XCURSOR_THEME").cloned(),
+            xcursor_size: env.get("XCURSOR_SIZE").cloned(),
         });
     }
     out.sort_by_key(|c| c.pid);
+    out
+}
+
+const THEME_ENV_KEYS: [&str; 6] = [
+    "GTK_THEME",
+    "GTK_ICON_THEME",
+    "GDK_SCALE",
+    "GDK_DPI_SCALE",
+    "XCURSOR_THEME",
+    "XCURSOR_SIZE",
+];
+
+fn strip_kdl_comment(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut quoted = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '"' {
+            quoted = !quoted;
+            out.push(c);
+        } else if !quoted && c == '/' && chars.peek() == Some(&'/') {
+            break;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn niri_environment_from_text(text: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let mut depth: i32 = 0;
+    let mut env_depth: Option<i32> = None;
+    for raw in text.lines() {
+        let line = strip_kdl_comment(raw);
+        let depth_before = depth;
+        depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
+        let trimmed = line.trim();
+        if env_depth.is_none() {
+            if trimmed.starts_with("environment") && line.contains('{') {
+                env_depth = Some(depth_before + 1);
+            }
+            continue;
+        }
+        if depth_before < env_depth.unwrap_or(0) {
+            env_depth = None;
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let Some(key) = parts.next() else { continue };
+        if !THEME_ENV_KEYS.contains(&key) {
+            continue;
+        }
+        let Some(rest) = parts.next() else { continue };
+        let Some(open) = rest.find('"') else { continue };
+        let Some(close) = rest[open + 1..].find('"') else {
+            continue;
+        };
+        out.insert(
+            key.to_string(),
+            rest[open + 1..open + 1 + close].to_string(),
+        );
+    }
+    out
+}
+
+fn hyprland_env_from_text(text: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        let Some(rest) = line.strip_prefix("env") else {
+            continue;
+        };
+        let Some(rest) = rest.trim().strip_prefix('=') else {
+            continue;
+        };
+        let Some((key, value)) = rest.split_once(',') else {
+            continue;
+        };
+        let key = key.trim();
+        if THEME_ENV_KEYS.contains(&key) {
+            out.insert(key.to_string(), value.trim().trim_matches('"').to_string());
+        }
+    }
+    out
+}
+
+fn session_config_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".config"))
+        })
+}
+
+fn collect_config_texts(
+    start: &Path,
+    hyprland: bool,
+    depth: u32,
+    seen: &mut HashSet<PathBuf>,
+    out: &mut Vec<String>,
+) {
+    let canonical = std::fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
+    if !seen.insert(canonical) || depth == 0 {
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(start) else {
+        return;
+    };
+    let targets: Vec<String> = text
+        .lines()
+        .filter_map(|raw| {
+            let line = raw.trim();
+            if hyprland {
+                let rest = line.strip_prefix("source")?;
+                let rest = rest.trim().strip_prefix('=')?.trim();
+                let token = rest.split_whitespace().next()?;
+                Some(token.trim_matches('"').to_string())
+            } else {
+                let rest = line.strip_prefix("include")?;
+                let open = rest.find('"')?;
+                let close = rest[open + 1..].find('"')?;
+                Some(rest[open + 1..open + 1 + close].to_string())
+            }
+        })
+        .collect();
+    out.push(text);
+    let base = start.parent().unwrap_or(start);
+    for target in targets {
+        let resolved = if let Some(stripped) = target.strip_prefix("~/") {
+            session_config_dir()
+                .map(|dir| dir.join("../").join(stripped))
+                .unwrap_or_else(|| PathBuf::from(target.clone()))
+        } else if Path::new(&target).is_absolute() {
+            PathBuf::from(&target)
+        } else {
+            base.join(&target)
+        };
+        let name = resolved
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        if let Some(star) = name.find('*') {
+            let (prefix, suffix) = name.split_at(star);
+            let suffix = &suffix[1..];
+            if let Some(parent) = resolved.parent()
+                && let Ok(entries) = std::fs::read_dir(parent)
+            {
+                for entry in entries.flatten() {
+                    let entry_name = entry.file_name().to_string_lossy().into_owned();
+                    if entry_name.starts_with(prefix) && entry_name.ends_with(suffix) {
+                        collect_config_texts(&entry.path(), hyprland, depth - 1, seen, out);
+                    }
+                }
+            }
+        } else {
+            collect_config_texts(&resolved, hyprland, depth - 1, seen, out);
+        }
+    }
+}
+
+fn compositor_config_env(comm: &str) -> HashMap<String, String> {
+    let Some(base) = session_config_dir() else {
+        return HashMap::new();
+    };
+    let (start, hyprland) = match comm {
+        "niri" => (base.join("niri/config.kdl"), false),
+        "Hyprland" => (base.join("hypr/hyprland.conf"), true),
+        _ => return HashMap::new(),
+    };
+    let mut seen = HashSet::new();
+    let mut texts = Vec::new();
+    collect_config_texts(&start, hyprland, 3, &mut seen, &mut texts);
+    let mut out = HashMap::new();
+    for text in &texts {
+        if hyprland {
+            out.extend(hyprland_env_from_text(text));
+        } else {
+            out.extend(niri_environment_from_text(text));
+        }
+    }
     out
 }
 
@@ -349,6 +552,12 @@ pub(crate) async fn resolve() -> Option<SessionEnv> {
             xdg_current_desktop: std::env::var("XDG_CURRENT_DESKTOP").ok(),
             dbus_session_bus_address: std::env::var("DBUS_SESSION_BUS_ADDRESS").ok(),
             xdg_runtime_dir: runtime.to_str().map(str::to_string),
+            gtk_theme: std::env::var("GTK_THEME").ok(),
+            gtk_icon_theme: std::env::var("GTK_ICON_THEME").ok(),
+            gdk_scale: std::env::var("GDK_SCALE").ok(),
+            gdk_dpi_scale: std::env::var("GDK_DPI_SCALE").ok(),
+            xcursor_theme: std::env::var("XCURSOR_THEME").ok(),
+            xcursor_size: std::env::var("XCURSOR_SIZE").ok(),
         });
     }
 
@@ -398,12 +607,25 @@ pub(crate) async fn resolve() -> Option<SessionEnv> {
         score,
         "resolved Wayland compositor"
     );
+    let cfg_env = compositor_config_env(&best.comm);
+    let pick = |key: &str, from_compositor: &Option<String>| {
+        cfg_env
+            .get(key)
+            .cloned()
+            .or_else(|| from_compositor.clone())
+    };
     Some(SessionEnv {
         wayland_display: best.display.clone(),
         display: best.x11_display.clone(),
         xdg_current_desktop: best.desktop.clone(),
         dbus_session_bus_address: best.dbus.clone(),
         xdg_runtime_dir: best.runtime_dir.to_str().map(str::to_string),
+        gtk_theme: pick("GTK_THEME", &best.gtk_theme),
+        gtk_icon_theme: pick("GTK_ICON_THEME", &best.gtk_icon_theme),
+        gdk_scale: pick("GDK_SCALE", &best.gdk_scale),
+        gdk_dpi_scale: pick("GDK_DPI_SCALE", &best.gdk_dpi_scale),
+        xcursor_theme: pick("XCURSOR_THEME", &best.xcursor_theme),
+        xcursor_size: pick("XCURSOR_SIZE", &best.xcursor_size),
     })
 }
 
@@ -436,6 +658,45 @@ mod tests {
         assert_eq!(tty_from_nr((4 << 8) | 2), Some(2));
         assert_eq!(tty_from_nr((5 << 8) | 2), None);
         assert_eq!(tty_from_nr(0), None);
+    }
+
+    #[test]
+    fn niri_environment_block_parsed() {
+        let text = r#"
+environment {
+    XCURSOR_THEME "Bibata-Modern-Classic"
+    // XCURSOR_SIZE "99"
+    GTK_THEME "Materia-dark" // trailing comment
+    GDK_SCALE "2"
+}
+output "eDP-1" {
+    GTK_THEME "Should-Not-Appear"
+}
+"#;
+        let env = niri_environment_from_text(text);
+        assert_eq!(
+            env.get("GTK_THEME").map(String::as_str),
+            Some("Materia-dark")
+        );
+        assert_eq!(env.get("GDK_SCALE").map(String::as_str), Some("2"));
+        assert_eq!(
+            env.get("XCURSOR_THEME").map(String::as_str),
+            Some("Bibata-Modern-Classic")
+        );
+        assert!(!env.contains_key("XCURSOR_SIZE"));
+    }
+
+    #[test]
+    fn hyprland_env_lines_parsed() {
+        let text =
+            "\n# comment\nenv = GTK_THEME,Materia-dark\nenv = XCURSOR_SIZE,24\n$mod = SUPER\n";
+        let env = hyprland_env_from_text(text);
+        assert_eq!(
+            env.get("GTK_THEME").map(String::as_str),
+            Some("Materia-dark")
+        );
+        assert_eq!(env.get("XCURSOR_SIZE").map(String::as_str), Some("24"));
+        assert_eq!(env.len(), 2);
     }
 
     #[test]

@@ -57,6 +57,18 @@ pub(crate) async fn spawn_popup(
         if let Some(runtime) = &target.xdg_runtime_dir {
             child.env("XDG_RUNTIME_DIR", runtime);
         }
+        for (key, value) in [
+            ("GTK_THEME", &target.gtk_theme),
+            ("GTK_ICON_THEME", &target.gtk_icon_theme),
+            ("GDK_SCALE", &target.gdk_scale),
+            ("GDK_DPI_SCALE", &target.gdk_dpi_scale),
+            ("XCURSOR_THEME", &target.xcursor_theme),
+            ("XCURSOR_SIZE", &target.xcursor_size),
+        ] {
+            if let Some(value) = value {
+                child.env(key, value);
+            }
+        }
     }
     if let Some((x, y)) = pos {
         child

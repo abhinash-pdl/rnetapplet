@@ -1,7 +1,7 @@
 # Maintainer: Abhinash Pdl
 
 pkgname=rnetapplet-bin
-pkgver=1.2.4
+pkgver=1.2.5
 pkgrel=1
 pkgdesc="Native Rust NetworkManager tray applet for wlroots Wayland compositors (prebuilt binaries)"
 arch=('x86_64' 'aarch64')
@@ -18,7 +18,7 @@ provides=('rnetapplet')
 conflicts=('rnetapplet' 'rnetapplet-git')
 options=(!strip)
 source=("rnetapplet.1")
-sha256sums=('86e536c4ecc4cdcf13819d3ec23ef2f91281f9895fe48490d7e10166a637c149')
+sha256sums=('fac9ce329351492589e24c3aa03e4445c5894edcccabd0c17cf920e984c17a46')
 source_x86_64=("$pkgname-$pkgver-x86_64-linux.tar.gz::https://github.com/abhinash-pdl/rnetapplet/releases/download/v$pkgver/rnetapplet-$pkgver-x86_64-linux.tar.gz")
 source_aarch64=("$pkgname-$pkgver-aarch64-linux.tar.gz::https://github.com/abhinash-pdl/rnetapplet/releases/download/v$pkgver/rnetapplet-$pkgver-aarch64-linux.tar.gz")
 sha256sums_x86_64=('971723d6df27f0c25fafc86ae0d5dcf71b8029dca26eb4eb6fd28866d1fa41ac')

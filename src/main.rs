@@ -36,6 +36,34 @@ fn process_is_rnetapplet(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
+fn escape_app_scope_cgroup() {
+    if std::env::var_os("INVOCATION_ID").is_some() {
+        return;
+    }
+    let uid = unsafe { libc::getuid() };
+    let base = format!("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service");
+    let leaf = format!("{base}/rnetapplet");
+    if std::fs::create_dir(&leaf).is_err() && !std::path::Path::new(&leaf).exists() {
+        tracing::warn!("could not create cgroup {leaf} for manual run");
+        return;
+    }
+    let own = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    if own.trim_end().ends_with("/rnetapplet") {
+        return;
+    }
+    match std::fs::write(
+        format!("{leaf}/cgroup.procs"),
+        std::process::id().to_string(),
+    ) {
+        Ok(()) => {
+            tracing::info!(
+                "moved into own cgroup {leaf}; terminal/app scope exit will not kill this instance"
+            )
+        }
+        Err(e) => tracing::warn!("could not move into {leaf}: {e}"),
+    }
+}
+
 fn claim_instance_lock() -> Result<()> {
     let dir = std::env::var_os("XDG_RUNTIME_DIR")
         .map(std::path::PathBuf::from)
@@ -88,6 +116,20 @@ async fn shutdown_signal() {
         _ = tokio::signal::ctrl_c() => {}
         _ = term.recv() => {}
     }
+}
+
+fn spawn_self_restart() {
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let Ok(exe) = std::env::current_exe() else {
+            std::process::exit(1);
+        };
+        use std::os::unix::process::CommandExt as _;
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let err = std::process::Command::new(&exe).args(&args).exec();
+        tracing::warn!("self-restart exec failed: {err}; exiting so the service can restart us");
+        std::process::exit(1);
+    });
 }
 
 fn purge_allocator_arenas() {
@@ -151,6 +193,7 @@ fn tune_allocator_return_memory() {
 
 fn main() -> Result<()> {
     unsafe {
+        libc::signal(libc::SIGHUP, libc::SIG_IGN);
         libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
     }
     if std::env::var_os("GSK_RENDERER").is_none() {
@@ -232,6 +275,7 @@ fn main() -> Result<()> {
         }
         return rt.block_on(dump_aps());
     }
+    escape_app_scope_cgroup();
     claim_instance_lock()?;
     if std::env::var_os("GDK_BACKEND").is_none() {
         unsafe { std::env::set_var("GDK_BACKEND", "wayland,x11") };
@@ -600,10 +644,16 @@ async fn backend_main(
                     refresher.publish_with(|m| m.nm_online = false);
                 }
                 if fail_streak >= 12 {
+                    if std::env::var_os("INVOCATION_ID").is_some() {
+                        tracing::warn!(
+                            "NetworkManager unreachable for {fail_streak} checks; exiting so the service restarts with a fresh connection"
+                        );
+                        std::process::exit(1);
+                    }
                     tracing::warn!(
-                        "NetworkManager unreachable for {fail_streak} checks; exiting so the service restarts with a fresh connection"
+                        "NetworkManager unreachable for {fail_streak} checks; staying alive because no supervisor will restart this instance"
                     );
-                    std::process::exit(1);
+                    fail_streak = 0;
                 }
             }
         }
@@ -755,19 +805,76 @@ async fn backend_main(
             let mut proc: Option<popup_spawn::PopupProc>;
             let mut last_popup_hs = false;
             tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                loop {
+                    if crate::session::resolve().await.is_some() {
+                        break;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        tracing::warn!("no compositor resolved before prewarm; spawning anyway");
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+            }
             proc =
                 popup_spawn::spawn_popup(&watch_rx, &tray_ev_tx, &popup_visible, None, true).await;
+            let mut next_prewarm = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
                 if let Some(p) = proc.as_mut() {
                     match p.child.try_wait() {
-                        Ok(Some(_)) | Err(_) => {
+                        Ok(Some(status)) => {
                             proc = None;
                             popup_visible.store(false, Ordering::Relaxed);
+                            if status.success() {
+                                next_prewarm = std::time::Instant::now()
+                                    + std::time::Duration::from_secs(3600);
+                                tracing::debug!("popup child idle-quit; not re-prewarming");
+                            } else {
+                                next_prewarm = std::time::Instant::now()
+                                    + std::time::Duration::from_millis(500);
+                                tracing::info!(
+                                    status = ?status,
+                                    "popup child exited unexpectedly; will re-prewarm"
+                                );
+                            }
+                        }
+                        Err(_) => {
+                            proc = None;
+                            popup_visible.store(false, Ordering::Relaxed);
+                            next_prewarm =
+                                std::time::Instant::now() + std::time::Duration::from_millis(500);
                         }
                         Ok(None) => {}
                     }
                 }
+                if proc.is_none() && std::time::Instant::now() >= next_prewarm {
+                    if crate::session::resolve().await.is_some() {
+                        proc = popup_spawn::spawn_popup(
+                            &watch_rx,
+                            &tray_ev_tx,
+                            &popup_visible,
+                            None,
+                            true,
+                        )
+                        .await;
+                        if proc.is_none() {
+                            next_prewarm =
+                                std::time::Instant::now() + std::time::Duration::from_secs(5);
+                        }
+                    } else {
+                        next_prewarm =
+                            std::time::Instant::now() + std::time::Duration::from_secs(1);
+                    }
+                }
+                let wake = if proc.is_none() {
+                    next_prewarm.saturating_duration_since(std::time::Instant::now())
+                } else {
+                    std::time::Duration::from_secs(3600)
+                };
                 tokio::select! {
+                    _ = tokio::time::sleep(wake) => {}
                     r = toggle_rx.recv() => {
                         let Ok(pos) = r else { break };
                         let ev = state::UiEvent::Toggle {
@@ -806,6 +913,8 @@ async fn backend_main(
                         {
                             proc = None;
                             popup_visible.store(false, Ordering::Relaxed);
+                            next_prewarm = std::time::Instant::now()
+                                + std::time::Duration::from_millis(500);
                         }
                     }
                 }
@@ -1505,6 +1614,10 @@ async fn backend_main(
                                                                                                     state::BackendCmd::PopupVisibility(_) => {}
                                                                                                     state::BackendCmd::ScanFrozen(frozen) => {
                                                                                                         scan_frozen.store(frozen, Ordering::Relaxed);
+                                                                                                    }
+                                                                                                    state::BackendCmd::RestartApplet => {
+                                                                                                        info!("restart requested from tray menu");
+                                                                                                        spawn_self_restart();
                                                                                                     }
                                                                                                     state::BackendCmd::Quit => break,
                                                                                                 }
