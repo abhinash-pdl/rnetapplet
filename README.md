@@ -124,19 +124,19 @@ install it:
 
 ```sh
 curl -LO \
-  https://github.com/abhinash-pdl/rnetapplet/releases/download/v1.2.4/rnetapplet-1.2.4-x86_64-linux.tar.gz
+  https://github.com/abhinash-pdl/rnetapplet/releases/download/v1.2.5/rnetapplet-1.2.5-x86_64-linux.tar.gz
 curl -LO \
-  https://github.com/abhinash-pdl/rnetapplet/releases/download/v1.2.4/rnetapplet-1.2.4-x86_64-linux.tar.gz.sha256
-sha256sum -c rnetapplet-1.2.4-x86_64-linux.tar.gz.sha256
-tar xzf rnetapplet-1.2.4-x86_64-linux.tar.gz
-cd rnetapplet-1.2.4-x86_64-linux
+  https://github.com/abhinash-pdl/rnetapplet/releases/download/v1.2.5/rnetapplet-1.2.5-x86_64-linux.tar.gz.sha256
+sha256sum -c rnetapplet-1.2.5-x86_64-linux.tar.gz.sha256
+tar xzf rnetapplet-1.2.5-x86_64-linux.tar.gz
+cd rnetapplet-1.2.5-x86_64-linux
 sudo install -Dm755 rnetapplet /usr/bin/rnetapplet
 sudo install -Dm755 rnetapplet-popup /usr/bin/rnetapplet-popup
 sudo install -Dm644 rnetapplet.desktop /usr/share/applications/rnetapplet.desktop
 sudo install -Dm644 rnetapplet.service /usr/lib/systemd/user/rnetapplet.service
 ```
 
-On 64-bit ARM machines, use the `rnetapplet-1.2.4-aarch64-linux.tar.gz`
+On 64-bit ARM machines, use the `rnetapplet-1.2.5-aarch64-linux.tar.gz`
 asset from the same release instead (same steps, same checksum flow with
 its own `.sha256` file).
 
